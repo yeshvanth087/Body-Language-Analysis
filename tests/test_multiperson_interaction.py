@@ -96,7 +96,7 @@ def test_ood_uncertainty_flags_close_two_person_and_low_margin() -> None:
         has_hug_class=False,
     )
     assert unc["uncertain"] is True
-    assert "outside supported classes" in str(unc["status"]).lower()
+    assert "action not confidently recognised" in str(unc["status"]).lower()
     assert len(unc["reasons"]) >= 1
 
     # Ambiguous Hug 42.2% vs Sit 40.8% must be flagged uncertain by margin & confidence.

@@ -581,7 +581,7 @@ elif page == "Action Recognition":
                 T.render_section_heading("UCF101 BiLSTM model", f"Grouped video-split {ucf_n}-class subset (top 5)")
                 if ucf_unc.get("uncertain"):
                     st.warning(
-                        f"**{ucf_unc.get('status', 'Action outside supported classes / uncertain prediction.')}**  \n"
+                        f"**{ucf_unc.get('status', 'Action not confidently recognised.')}**  \n"
                         + " ".join(str(r) for r in (ucf_unc.get("reasons") or [])),
                         icon=":material/warning:",
                     )
@@ -596,7 +596,7 @@ elif page == "Action Recognition":
                 T.render_section_heading("HMDB51 BiLSTM model", f"Official Split 1 {hmdb_n}-class multi-person subset (top 5)")
                 if hmdb_unc.get("uncertain"):
                     st.warning(
-                        f"**{hmdb_unc.get('status', 'Action outside supported classes / uncertain prediction.')}**  \n"
+                        f"**{hmdb_unc.get('status', 'Action not confidently recognised.')}**  \n"
                         + " ".join(str(r) for r in (hmdb_unc.get("reasons") or [])),
                         icon=":material/warning:",
                     )

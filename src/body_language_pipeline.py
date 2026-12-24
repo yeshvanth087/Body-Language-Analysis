@@ -90,7 +90,8 @@ def _load_lstm_checkpoint(ckpt_path: Path, device: torch.device) -> Optional[Dic
     # Derive interaction requirement directly from the authoritative feature_names schema
     # (never rely solely on an optional metadata boolean).
     requires_interactions = bool(ckpt.get("with_interactions", False)) or ife.schema_requires_interactions(feat_names)
-    model = ar.ActionLSTM(
+    model = ar.build_action_model(
+        arch=str(hp.get("arch", "lstm")),
         input_dim=input_dim,
         num_classes=int(hp["num_classes"]),
         hidden_size=int(hp["hidden_size"]),
@@ -102,12 +103,14 @@ def _load_lstm_checkpoint(ckpt_path: Path, device: torch.device) -> Optional[Dic
     model.to(device).eval()
     return {
         "model": model,
+        "arch": str(hp.get("arch", "lstm")),
         "classes": list(ckpt["classes"]),
         "feature_names": feat_names,
         "scaler_mean": scaler_mean,
         "scaler_std": scaler_std,
         "seq_len": int(hp["seq_len"]),
         "temperature": float(ckpt.get("temperature", 1.0)),
+        "val_energy_p95": ckpt.get("val_energy_p95"),
         "preprocess_mode": str(ckpt.get("preprocess_mode", "squash")),
         "with_interactions": requires_interactions,
     }
@@ -121,6 +124,7 @@ def _evaluate_action_uncertainty(
     two_person_ratio: float = 0.0,
     close_contact_ratio: float = 0.0,
     has_hug_class: bool = False,
+    val_energy_p95: Optional[float] = None,
 ) -> Dict[str, object]:
     """Compute validation-calibrated OOD & uncertainty diagnostics (never alters labels)."""
     k = max(len(probs), 2)
@@ -131,6 +135,7 @@ def _evaluate_action_uncertainty(
     # Energy score E(x) = -logsumexp(logits / T) (higher => less in-distribution support).
     max_l = float(np.max(scaled_logits))
     energy = float(-(max_l + np.log(np.sum(np.exp(scaled_logits - max_l)))))
+    energy_thr = float(val_energy_p95) if val_energy_p95 is not None else -3.35
 
     reasons: List[str] = []
     if pose_detection_rate < 0.25:
@@ -141,8 +146,8 @@ def _evaluate_action_uncertainty(
         reasons.append(f"Top two classes are too close (margin {margin * 100:.1f}%).")
     if norm_ent > 0.62:
         reasons.append(f"High prediction entropy ({norm_ent:.2f}).")
-    if dataset_name == "ucf101" and energy > -3.35:
-        reasons.append(f"Out-of-distribution energy score ({energy:.2f} > -3.35).")
+    if dataset_name == "ucf101" and energy > energy_thr:
+        reasons.append(f"Out-of-distribution energy score ({energy:.2f} > {energy_thr:.2f}).")
     if not has_hug_class and two_person_ratio >= 0.25 and close_contact_ratio >= 0.20:
         reasons.append("Close two-person interaction detected (not covered by this single-person subset).")
 
@@ -150,7 +155,7 @@ def _evaluate_action_uncertainty(
     return {
         "uncertain": uncertain,
         "status": (
-            "Action outside supported classes / uncertain prediction."
+            "Action not confidently recognised."
             if uncertain
             else "Supported class prediction"
         ),
@@ -158,6 +163,7 @@ def _evaluate_action_uncertainty(
         "margin": round(margin, 4),
         "normalized_entropy": round(norm_ent, 4),
         "energy": round(energy, 3),
+        "energy_threshold": round(energy_thr, 3),
         "reasons": reasons,
     }
 
@@ -765,23 +771,31 @@ def analyze_video(
         key = (str(bundle.get("preprocess_mode", "squash")), bool(bundle.get("with_interactions", False)))
         cls_list = list(bundle["classes"])  # type: ignore[arg-type]
         supported_classes[ds_name] = cls_list
+        model_df = lstm_df_by_key[key]
         preds, probs, s_logits = _predict_lstm_action_with_diagnostics(
             bundle,
-            lstm_df_by_key[key],
+            model_df,
             device,
             top_k=5,
             dataset_name=ds_name,
             max_persons_detected=max_persons_det,
         )
+        # Use the actual LSTM sampled-frame detection rate (not display frames) for uncertainty.
+        if not model_df.empty and "is_detected" in model_df.columns:
+            model_det_rate = float(model_df["is_detected"].to_numpy(dtype=np.float32).mean())
+        else:
+            model_det_rate = det_rate
+        raw_val_e95 = bundle.get("val_energy_p95")
         action_results[ds_name] = preds
         action_uncertainty[ds_name] = _evaluate_action_uncertainty(
             probs=probs,
             scaled_logits=s_logits,
             dataset_name=ds_name,
-            pose_detection_rate=det_rate,
+            pose_detection_rate=model_det_rate,
             two_person_ratio=two_person_ratio,
             close_contact_ratio=close_contact_ratio,
             has_hug_class=any(c.lower() == "hug" for c in cls_list),
+            val_energy_p95=float(raw_val_e95) if raw_val_e95 is not None else None,
         )
     lstm_bundles.clear()
     gc.collect()

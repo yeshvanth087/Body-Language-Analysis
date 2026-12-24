@@ -268,11 +268,25 @@ def fit_apply_scaler(
 class SequenceDataset(Dataset):
     """PyTorch Dataset returning `(sequence, valid_length, label)`."""
 
-    def __init__(self, X: np.ndarray, lengths: np.ndarray, y: np.ndarray, augment: bool = False):
+    def __init__(
+        self,
+        X: np.ndarray,
+        lengths: np.ndarray,
+        y: np.ndarray,
+        augment: bool = False,
+        jitter: float = 0.04,
+        frame_drop: float = 0.12,
+        feat_drop: float = 0.0,
+        temporal_shift: bool = False,
+    ):
         self.X = X.astype(np.float32)
         self.lengths = lengths.astype(np.int64)
         self.y = y.astype(np.int64)
         self.augment = augment
+        self.jitter = float(jitter)
+        self.frame_drop = float(frame_drop)
+        self.feat_drop = float(feat_drop)
+        self.temporal_shift = bool(temporal_shift)
 
     def __len__(self) -> int:
         return int(self.X.shape[0])
@@ -281,12 +295,23 @@ class SequenceDataset(Dataset):
         seq = self.X[idx].copy()
         L = int(self.lengths[idx])
         if self.augment and L > 0:
-            # Gaussian jitter + random frame dropout prevent overfitting and
-            # stop the LSTM from exploiting low pose detection as a class shortcut.
-            seq[:L] += np.random.normal(0.0, 0.04, size=seq[:L].shape).astype(np.float32)
-            drop_mask = np.random.rand(L) < 0.12
-            if drop_mask.any() and not drop_mask.all():
-                seq[:L][drop_mask] = 0.0
+            # Optional random temporal sub-crop resampled back to L for pace/phase invariance.
+            if self.temporal_shift and L > 6 and np.random.rand() < 0.5:
+                k = int(np.random.randint(max(4, int(L * 0.7)), L + 1))
+                start = int(np.random.randint(0, L - k + 1))
+                cropped = seq[start : start + k]
+                seq[:L] = cropped[np.linspace(0, k - 1, L, dtype=int)]
+            # Gaussian jitter + optional feature dropout + random frame dropout prevent
+            # overfitting and stop the network from exploiting low pose detection shortcuts.
+            if self.jitter > 0:
+                seq[:L] += np.random.normal(0.0, self.jitter, size=seq[:L].shape).astype(np.float32)
+            if self.feat_drop > 0:
+                fmask = np.random.rand(seq.shape[1]) < self.feat_drop
+                seq[:L, fmask] = 0.0
+            if self.frame_drop > 0:
+                drop_mask = np.random.rand(L) < self.frame_drop
+                if drop_mask.any() and not drop_mask.all():
+                    seq[:L][drop_mask] = 0.0
         return torch.from_numpy(seq), L, int(self.y[idx])
 
 
@@ -339,6 +364,86 @@ class ActionLSTM(nn.Module):
         max_pool = out.masked_fill(~mask.unsqueeze(-1), neg_inf).max(dim=1).values
         pooled = torch.cat([mean_pool, max_pool], dim=-1)
         return self.classifier(pooled)
+
+
+class ActionBiGRU(nn.Module):
+    """Compact regularized BiGRU classifier with masked mean+max temporal pooling."""
+
+    def __init__(
+        self,
+        input_dim: int,
+        num_classes: int,
+        hidden_size: int = 96,
+        num_layers: int = 1,
+        dropout: float = 0.45,
+        bidirectional: bool = True,
+    ) -> None:
+        super().__init__()
+        self.input_proj = nn.Sequential(
+            nn.Linear(input_dim, hidden_size),
+            nn.LayerNorm(hidden_size),
+            nn.GELU(),
+            nn.Dropout(dropout * 0.5),
+        )
+        self.gru = nn.GRU(
+            input_size=hidden_size,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+            bidirectional=bidirectional,
+        )
+        out_dim = hidden_size * (2 if bidirectional else 1)
+        self.classifier = nn.Sequential(
+            nn.LayerNorm(out_dim * 2),
+            nn.Dropout(dropout),
+            nn.Linear(out_dim * 2, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        h = self.input_proj(x)
+        out, _ = self.gru(h)
+        t_len = out.size(1)
+        device = out.device
+        time_ids = torch.arange(t_len, device=device).unsqueeze(0)
+        mask = time_ids < lengths.clamp(min=1).to(device).unsqueeze(1)
+        mask_f = mask.unsqueeze(-1).type_as(out)
+        mean_pool = (out * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp(min=1.0)
+        neg_inf = torch.finfo(out.dtype).min
+        max_pool = out.masked_fill(~mask.unsqueeze(-1), neg_inf).max(dim=1).values
+        return self.classifier(torch.cat([mean_pool, max_pool], dim=-1))
+
+
+def build_action_model(
+    arch: str,
+    input_dim: int,
+    num_classes: int,
+    hidden_size: int = 128,
+    num_layers: int = 2,
+    dropout: float = 0.4,
+    bidirectional: bool = True,
+) -> nn.Module:
+    """Instantiate either `ActionLSTM` (default, legacy-compatible) or `ActionBiGRU`."""
+    kind = str(arch or "lstm").lower()
+    if kind == "bigru":
+        return ActionBiGRU(
+            input_dim=input_dim,
+            num_classes=num_classes,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            dropout=dropout,
+            bidirectional=bidirectional,
+        )
+    if kind == "lstm":
+        return ActionLSTM(
+            input_dim=input_dim,
+            num_classes=num_classes,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            dropout=dropout,
+            bidirectional=bidirectional,
+        )
+    raise ValueError(f"Unsupported action model arch: {arch}")
 
 
 def _run_epoch(
@@ -483,6 +588,28 @@ def _fit_temperature_scaling(
     return round(best_t, 3)
 
 
+def _compute_val_energy_p95(
+    model: nn.Module,
+    val_loader: DataLoader,
+    temperature: float,
+    device: torch.device,
+) -> Optional[float]:
+    """Compute the 95th-percentile free energy `-logsumexp(logits/T)` on validation data."""
+    model.eval()
+    energies: List[np.ndarray] = []
+    safe_t = max(0.1, float(temperature))
+    with torch.inference_mode():
+        for xb, lb, _ in val_loader:
+            xb = xb.to(device)
+            lb = torch.as_tensor(lb, dtype=torch.long, device=device)
+            scaled = model(xb, lb).float().cpu() / safe_t
+            en = -(torch.logsumexp(scaled, dim=1).numpy())
+            energies.append(en)
+    if not energies:
+        return None
+    return round(float(np.percentile(np.concatenate(energies), 95)), 3)
+
+
 def train_and_evaluate(
     dataset_name: str,
     manifest_csv: Path,
@@ -504,6 +631,11 @@ def train_and_evaluate(
     seed: int = 42,
     requested_device: str = "auto",
     select_by: str = "loss",
+    arch: str = "lstm",
+    jitter: float = 0.04,
+    frame_drop: float = 0.12,
+    feat_drop: float = 0.0,
+    temporal_shift: bool = False,
 ) -> Dict[str, object]:
     """Run one complete, leak-free train/val/test LSTM experiment for `dataset_name`."""
     seed_everything(seed)
@@ -555,7 +687,20 @@ def train_and_evaluate(
         use_amp,
     )
 
-    train_loader = DataLoader(SequenceDataset(X_norm[train_idx], lengths[train_idx], y[train_idx], augment=True), batch_size=batch_size, shuffle=True)
+    train_loader = DataLoader(
+        SequenceDataset(
+            X_norm[train_idx],
+            lengths[train_idx],
+            y[train_idx],
+            augment=True,
+            jitter=jitter,
+            frame_drop=frame_drop,
+            feat_drop=feat_drop,
+            temporal_shift=temporal_shift,
+        ),
+        batch_size=batch_size,
+        shuffle=True,
+    )
     val_loader = DataLoader(SequenceDataset(X_norm[val_idx], lengths[val_idx], y[val_idx], augment=False), batch_size=batch_size, shuffle=False)
     test_loader = DataLoader(SequenceDataset(X_norm[test_idx], lengths[test_idx], y[test_idx], augment=False), batch_size=batch_size, shuffle=False)
 
@@ -564,7 +709,8 @@ def train_and_evaluate(
     cls_weights = np.where(cls_counts > 0, cls_counts.sum() / (num_classes * np.maximum(cls_counts, 1.0)), 1.0)
     weight_tensor = torch.tensor(cls_weights, dtype=torch.float32, device=device)
 
-    model = ActionLSTM(
+    model = build_action_model(
+        arch=arch,
         input_dim=input_dim,
         num_classes=num_classes,
         hidden_size=hidden_size,
@@ -619,7 +765,11 @@ def train_and_evaluate(
         model.load_state_dict(best_state)
 
     temperature = _fit_temperature_scaling(model, val_loader, device)
-    LOGGER.info("[%s] Fitted validation temperature scaling: T=%.3f | preprocess=%s", dataset_name, temperature, preprocess_mode)
+    val_energy_p95 = _compute_val_energy_p95(model, val_loader, temperature, device)
+    LOGGER.info(
+        "[%s] Fitted validation calibration: T=%.3f | val_energy_p95=%s | arch=%s | preprocess=%s",
+        dataset_name, temperature, val_energy_p95, arch, preprocess_mode,
+    )
 
     models_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = models_dir / f"action_lstm_{dataset_name}.pt"
@@ -632,9 +782,11 @@ def train_and_evaluate(
             "scaler_mean": mean,
             "scaler_std": std,
             "temperature": temperature,
+            "val_energy_p95": val_energy_p95,
             "preprocess_mode": preprocess_mode,
             "with_interactions": with_interactions,
             "hyperparams": {
+                "arch": str(arch).lower(),
                 "input_dim": input_dim,
                 "num_classes": num_classes,
                 "hidden_size": hidden_size,
@@ -773,6 +925,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--patience", type=int, default=15)
     parser.add_argument("--select-by", choices=["loss", "f1"], default="loss")
+    parser.add_argument("--arch", choices=["lstm", "bigru"], default="lstm")
+    parser.add_argument("--jitter", type=float, default=0.04)
+    parser.add_argument("--frame-drop", type=float, default=0.12)
+    parser.add_argument("--feat-drop", type=float, default=0.0)
+    parser.add_argument("--temporal-shift", action="store_true")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -812,6 +969,11 @@ def main() -> int:
             requested_device=args.device,
             seed=args.seed,
             select_by=args.select_by,
+            arch=args.arch,
+            jitter=args.jitter,
+            frame_drop=args.frame_drop,
+            feat_drop=args.feat_drop,
+            temporal_shift=args.temporal_shift,
         )
         all_metrics.append(metrics)
 

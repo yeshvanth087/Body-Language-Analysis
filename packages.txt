@@ -7,3 +7,4 @@ libgomp1
 libportaudio2
 ffmpeg
 libegl1
+libgles2

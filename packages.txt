@@ -1,0 +1,10 @@
+# System (APT) packages for headless Linux deployments (e.g., Streamlit Community Cloud)
+# Required by OpenCV (opencv-contrib-python), MediaPipe, sounddevice, PyTorch OpenMP, and video codecs.
+libgl1
+libglib2.0-0
+libsm6
+libxext6
+libxrender1
+libgomp1
+libportaudio2
+ffmpeg

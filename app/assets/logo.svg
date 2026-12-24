@@ -1,0 +1,29 @@
+<svg width="44" height="44" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="plumRing" x1="0" y1="0" x2="44" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA"/>
+      <stop offset="55%" stop-color="#E9A8B5"/>
+      <stop offset="100%" stop-color="#D6A06F"/>
+    </linearGradient>
+    <linearGradient id="plumCore" x1="6" y1="6" x2="38" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#302438"/>
+      <stop offset="100%" stop-color="#151219"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="42" height="42" rx="12" fill="url(#plumRing)"/>
+  <rect x="3" y="3" width="38" height="38" rx="10" fill="url(#plumCore)"/>
+  <!-- Stylized AI body pose skeleton -->
+  <line x1="22" y1="15.5" x2="22" y2="25" stroke="#A78BFA" stroke-width="2.2" stroke-linecap="round"/>
+  <line x1="14" y1="20" x2="22" y2="17" stroke="#E9A8B5" stroke-width="2" stroke-linecap="round"/>
+  <line x1="30" y1="15.5" x2="22" y2="17" stroke="#D6A06F" stroke-width="2" stroke-linecap="round"/>
+  <line x1="22" y1="25" x2="16.5" y2="33" stroke="#A78BFA" stroke-width="2.1" stroke-linecap="round"/>
+  <line x1="22" y1="25" x2="27.5" y2="33" stroke="#A78BFA" stroke-width="2.1" stroke-linecap="round"/>
+  <!-- Nodes -->
+  <circle cx="22" cy="11.5" r="3" fill="#FAF7FC"/>
+  <circle cx="22" cy="17" r="2" fill="#E9A8B5"/>
+  <circle cx="14" cy="20" r="2" fill="#E9A8B5"/>
+  <circle cx="30" cy="15.5" r="2.2" fill="#70C69B"/>
+  <circle cx="22" cy="25" r="2.2" fill="#D6A06F"/>
+  <circle cx="16.5" cy="33" r="1.9" fill="#FAF7FC"/>
+  <circle cx="27.5" cy="33" r="1.9" fill="#FAF7FC"/>
+</svg>

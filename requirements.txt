@@ -1,0 +1,41 @@
+# Body Language Analysis from Video (Kinesis AI) — Cloud & Runtime Dependencies
+#
+# STREAMLIT COMMUNITY CLOUD / CPU-ONLY LINUX:
+#   Streamlit Community Cloud automatically installs packages from this file
+#   together with Linux system libraries listed in packages.txt.
+#
+#   For smaller CPU-only Linux builds (Docker / Render / local CPU), install CPU wheels first:
+#     pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#     pip install -r requirements.txt
+#
+# LOCAL NVIDIA GPU (e.g. RTX 3050, 4 GB VRAM, CUDA 13.x driver):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
+#   pip install -r requirements.txt
+#
+# IMPORTANT: Keep opencv-contrib-python (NOT opencv-python) because mediapipe>=1.5
+# depends on opencv-contrib-python; installing both causes cv2 namespace conflicts.
+# Note: Recommended cloud runtime is Python 3.11 or 3.12 (local dev uses 3.14).
+# Optional test dependency (not needed in cloud runtime): pip install pytest>=8.0.0
+
+# Web Dashboard UI
+streamlit>=1.60.0,<2.0.0
+
+# Deep Learning (PyPI-compatible; no +cu132 local tag so Linux cloud builds succeed)
+torch>=2.5.0,<3.0.0
+torchvision>=0.20.0,<1.0.0
+
+# Computer Vision & Pose Detection
+opencv-contrib-python>=4.10.0,<6.0.0
+mediapipe>=1.5.0,<2.0.0
+Pillow>=10.0.0,<14.0.0
+
+# Scientific Computing & Data Handling
+numpy>=2.0.0,<3.0.0
+pandas>=2.2.0,<4.0.0
+scipy>=1.14.0,<2.0.0
+scikit-learn>=1.5.0,<2.0.0
+
+# Configuration, Progress & Visualization
+PyYAML>=6.0.0,<7.0.0
+matplotlib>=3.9.0,<4.0.0
+tqdm>=4.66.0,<5.0.0

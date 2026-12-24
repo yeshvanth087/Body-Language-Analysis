@@ -1,0 +1,89 @@
+# Central dataset paths and preprocessing configuration
+# All paths are relative to the project root (resolved via DATA_ROOT env var if set).
+# Original files under datasets/ are strictly READ-ONLY and never modified.
+
+project_root: "."
+
+datasets:
+  ucf101:
+    videos_dir: "datasets/UCF101/UCF-101"
+    splits_dir: null  # Official ucfTrainTestlist not present locally
+    video_extensions: [".avi", ".mp4", ".mkv", ".mov"]
+    initial_classes:
+      - "BodyWeightSquats"
+      - "BoxingPunchingBag"
+      - "Drumming"
+      - "Fencing"
+      - "JumpingJack"
+      - "Lunges"
+      - "Punch"
+      - "PushUps"
+      - "TaiChi"
+      - "WritingOnBoard"
+
+  hmdb51:
+    archives_dir: "datasets/HMDB51/hmdb51_org"
+    # Extracted videos are stored separately so original .rar files stay untouched.
+    videos_dir: "extracted_features/hmdb51_videos"
+    splits_dir: "datasets/HMDB51/test_train_splits/testTrainMulti_7030_splits"
+    video_extensions: [".avi", ".mp4", ".mkv", ".mov"]
+    initial_classes:
+      - "clap"
+      - "hug"
+      - "laugh"
+      - "punch"
+      - "run"
+      - "sit"
+      - "smile"
+      - "stand"
+      - "walk"
+      - "wave"
+
+  ntu_rgbd:
+    skeletons_dir: "datasets/NTU_RGBD/nturgb+d_skeletons"
+    output_dir: "extracted_features/ntu60"
+
+  emotic:
+    # Double-nested paths verified during Phase 1 inspection
+    images_dir: "datasets/EMOTIC/emotic/emotic"
+    annotations_mat: "datasets/EMOTIC/Annotations/Annotations/Annotations.mat"
+    output_dir: "extracted_features/emotic"
+
+outputs:
+  frames_dir: "extracted_features/frames"
+  poses_dir: "extracted_features/poses"
+  body_features_dir: "extracted_features/body_features"
+  pose_viz_dir: "results/pose_visualizations"
+  feature_viz_dir: "results/feature_visualizations"
+  manifests_dir: "extracted_features/manifests"
+  logs_dir: "results/logs"
+
+pose_detection:
+  model_path: "models/mediapipe/pose_landmarker_full.task"
+  model_variant: "full"
+  num_poses: 1
+  min_pose_detection_confidence: 0.4
+  min_pose_presence_confidence: 0.4
+  min_tracking_confidence: 0.4
+  visibility_threshold: 0.3
+  viz_max_frames: 6
+
+feature_extraction:
+  min_visibility: 0.3
+  rolling_window: 5
+  low_coverage_threshold: 0.4
+  frame_interval_fallback: 5
+  default_fps: 25.0
+  visualize: true
+
+video_preprocessing:
+  # Extract 1 frame every `frame_interval` frames (set target_fps to override dynamically)
+  frame_interval: 5
+  target_fps: null
+  max_frames_per_video: 32
+  resize_width: 224
+  resize_height: 224
+  jpeg_quality: 92
+  # Small initial sample size per dataset (increase later when scaling up)
+  sample_videos_per_dataset: 5
+  random_seed: 42

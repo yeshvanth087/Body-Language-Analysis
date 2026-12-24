@@ -1,0 +1,77 @@
+# ==============================================================================
+# Body Language Analysis from Video (Kinesis AI) — .gitignore
+# Excludes raw datasets, derived caches, outputs, virtualenvs, temp uploads,
+# and secrets. Explicitly KEEPS trained inference model weights under models/.
+# ==============================================================================
+
+# --- Raw datasets (NEVER commit or upload original datasets) ---
+datasets/
+/datasets
+
+# --- Derived feature caches, extracted frames & sample clips ---
+extracted_features/
+/extracted_features
+
+# --- Generated reports, logs, plots & annotated videos ---
+results/
+/results
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+.conda/
+
+# --- Python bytecode, caches & test artifacts ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# --- Temporary uploaded videos & scratch files ---
+tmp/
+temp/
+uploads/
+bodylang_upload_*/
+*.tmp
+*.part
+*.bak
+*.log
+*.swp
+*.swo
+scratch/
+
+# --- Secrets, API keys & local Streamlit overrides ---
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+*.crt
+credentials*.json
+
+# --- OS & IDE metadata ---
+.DS_Store
+Thumbs.db
+desktop.ini
+__MACOSX/
+.vscode/
+.idea/
+.ipynb_checkpoints/
+
+# --- Trained model weights REQUIRED for inference (DO NOT EXCLUDE) ---
+!models/
+!models/**
+!models/*.pt
+!models/**/*.pt
+!models/**/*.task

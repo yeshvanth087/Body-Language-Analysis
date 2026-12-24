@@ -167,6 +167,8 @@ def _predict_lstm_action_with_diagnostics(
     frame_df: pd.DataFrame,
     device: torch.device,
     top_k: int = 5,
+    dataset_name: str = "unknown",
+    max_persons_detected: int = 0,
 ) -> Tuple[List[Dict[str, object]], np.ndarray, np.ndarray]:
     feat_names: List[str] = bundle["feature_names"]  # type: ignore[assignment]
     seq_len: int = int(bundle["seq_len"])  # type: ignore[arg-type]
@@ -175,6 +177,28 @@ def _predict_lstm_action_with_diagnostics(
     classes: List[str] = bundle["classes"]  # type: ignore[assignment]
     model: torch.nn.Module = bundle["model"]  # type: ignore[assignment]
     temperature: float = max(0.1, float(bundle.get("temperature", 1.0)))  # type: ignore[arg-type]
+
+    expected_inter = [c for c in ife.INTERACTION_FEATURE_COLUMNS if c in feat_names]
+    missing_inter = [c for c in expected_inter if c not in frame_df.columns]
+    dtype_summary = {str(k): int(v) for k, v in frame_df.dtypes.value_counts().items()}
+    LOGGER.info(
+        "[%s] Pre-inference schema check | df_shape=%s | avail_cols=%d | expected_cols=%d | "
+        "expected_inter=%d | missing_inter=%s | dtypes=%s | max_persons=%d",
+        dataset_name,
+        tuple(frame_df.shape),
+        len(frame_df.columns),
+        len(feat_names),
+        len(expected_inter),
+        missing_inter,
+        dtype_summary,
+        max_persons_detected,
+    )
+    if missing_inter:
+        LOGGER.error(
+            "[%s] Missing interaction columns! available=%s",
+            dataset_name,
+            list(frame_df.columns),
+        )
 
     mat = ife.validate_feature_dataframe(frame_df, feat_names)
     fixed, valid_len = ar.pad_or_resample_sequence(mat, seq_len)
@@ -741,7 +765,14 @@ def analyze_video(
         key = (str(bundle.get("preprocess_mode", "squash")), bool(bundle.get("with_interactions", False)))
         cls_list = list(bundle["classes"])  # type: ignore[arg-type]
         supported_classes[ds_name] = cls_list
-        preds, probs, s_logits = _predict_lstm_action_with_diagnostics(bundle, lstm_df_by_key[key], device, top_k=5)
+        preds, probs, s_logits = _predict_lstm_action_with_diagnostics(
+            bundle,
+            lstm_df_by_key[key],
+            device,
+            top_k=5,
+            dataset_name=ds_name,
+            max_persons_detected=max_persons_det,
+        )
         action_results[ds_name] = preds
         action_uncertainty[ds_name] = _evaluate_action_uncertainty(
             probs=probs,

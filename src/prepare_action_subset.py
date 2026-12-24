@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -33,6 +34,7 @@ os.environ.setdefault("GLOG_minloglevel", "2")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 from src import feature_extraction as fe  # noqa: E402
+from src import interaction_features as ife  # noqa: E402
 from src import pose_detection as pd_mod  # noqa: E402
 
 LOGGER = logging.getLogger("prepare_action_subset")
@@ -192,6 +194,7 @@ def extract_video_features_in_memory(
     rolling_window: int = 5,
     low_coverage_threshold: float = 0.25,
     letterbox: bool = False,
+    with_interactions: bool = False,
 ) -> Optional[Dict[str, object]]:
     """Sample `target_frames` uniformly across a video, run MediaPipe pose, extract features."""
     cap = cv2.VideoCapture(str(video_path))
@@ -237,35 +240,84 @@ def extract_video_features_in_memory(
         if not raw_frames:
             return None
 
-        frame_results: List[pd_mod.PoseFrameResult] = []
-        for idx, frame in enumerate(raw_frames):
-            resized = (
-                pd_mod.letterbox_to_square(frame, resize_wh[0])
-                if letterbox
-                else cv2.resize(frame, resize_wh, interpolation=cv2.INTER_AREA)
-            )
-            frame_results.append(
-                detector.detect_image(resized, frame_index=idx, frame_name=f"f{idx:03d}")
-            )
-
-        landmarks = np.stack([r.landmarks for r in frame_results], axis=0)
-        detected_mask = np.array([r.detected for r in frame_results], dtype=np.bool_)
         dt_sec = max(1e-3, (actual_total / max(len(raw_frames), 1)) / fps)
+        max_persons_detected = 0
+        two_person_ratio = 0.0
 
-        feat_res = fe.extract_features_from_sequence(
-            landmarks=landmarks,
-            detected_mask=detected_mask,
-            dt_sec=dt_sec,
-            min_visibility=min_visibility,
-            rolling_window=rolling_window,
-            low_coverage_threshold=low_coverage_threshold,
-        )
+        if with_interactions:
+            per_frame_multi: List[List[pd_mod.PoseFrameResult]] = []
+            for idx, frame in enumerate(raw_frames):
+                resized = (
+                    pd_mod.letterbox_to_square(frame, resize_wh[0])
+                    if letterbox
+                    else cv2.resize(frame, resize_wh, interpolation=cv2.INTER_AREA)
+                )
+                per_frame_multi.append(
+                    detector.detect_image_multi(resized, frame_index=idx, frame_name=f"f{idx:03d}")
+                )
+            lms_a, mask_a, lms_b, mask_b, max_persons_detected = pd_mod.track_two_person_sequences(
+                per_frame_multi
+            )
+            # Use primary person (higher detection coverage) for single-body features.
+            if int(mask_b.sum()) > int(mask_a.sum()):
+                prim_lms, prim_mask = lms_b, mask_b
+            else:
+                prim_lms, prim_mask = lms_a, mask_a
+            landmarks, detected_mask = prim_lms, prim_mask
+
+            feat_res = fe.extract_features_from_sequence(
+                landmarks=landmarks,
+                detected_mask=detected_mask,
+                dt_sec=dt_sec,
+                min_visibility=min_visibility,
+                rolling_window=rolling_window,
+                low_coverage_threshold=low_coverage_threshold,
+            )
+            inter_df = ife.extract_interaction_features(
+                lms_a, mask_a, lms_b, mask_b, dt_sec=dt_sec, min_visibility=0.25, rolling_window=rolling_window
+            )
+            two_person_ratio = float(inter_df["two_person_detected"].mean()) if len(inter_df) else 0.0
+            merged_df = pd.concat(
+                [feat_res["frame_df"].reset_index(drop=True), inter_df.reset_index(drop=True)],  # type: ignore[union-attr]
+                axis=1,
+            )
+            seq_features = merged_df.to_numpy(dtype=np.float32)
+            feat_names = list(merged_df.columns)
+        else:
+            frame_results: List[pd_mod.PoseFrameResult] = []
+            for idx, frame in enumerate(raw_frames):
+                resized = (
+                    pd_mod.letterbox_to_square(frame, resize_wh[0])
+                    if letterbox
+                    else cv2.resize(frame, resize_wh, interpolation=cv2.INTER_AREA)
+                )
+                frame_results.append(
+                    detector.detect_image(resized, frame_index=idx, frame_name=f"f{idx:03d}")
+                )
+
+            landmarks = np.stack([r.landmarks for r in frame_results], axis=0)
+            detected_mask = np.array([r.detected for r in frame_results], dtype=np.bool_)
+            max_persons_detected = int(np.any(detected_mask))
+
+            feat_res = fe.extract_features_from_sequence(
+                landmarks=landmarks,
+                detected_mask=detected_mask,
+                dt_sec=dt_sec,
+                min_visibility=min_visibility,
+                rolling_window=rolling_window,
+                low_coverage_threshold=low_coverage_threshold,
+            )
+            seq_features = feat_res["sequence_features"]  # type: ignore[assignment]
+            feat_names = feat_res["feature_names"]  # type: ignore[assignment]
+
         return {
-            "sequence_features": feat_res["sequence_features"],
-            "feature_names": feat_res["feature_names"],
+            "sequence_features": seq_features,
+            "feature_names": feat_names,
             "detected_mask": detected_mask,
             "detection_rate": float(feat_res["detection_rate"]),
             "low_coverage": bool(feat_res["low_coverage"]),
+            "max_persons_detected": max_persons_detected,
+            "two_person_ratio": two_person_ratio,
             "fps": fps,
             "raw_frame_count": actual_total,
             "sampled_frames": len(raw_frames),
@@ -283,7 +335,11 @@ def build_subset_cache(
     train_groups_per_class: int = 19,
     test_groups_per_class: int = 6,
     clips_per_group: int = 3,
+    train_per_class: int = 70,
+    test_per_class: int = 30,
     letterbox: bool = False,
+    num_poses: int = 1,
+    with_interactions: bool = False,
 ) -> Path:
     """Build and save leak-free subset feature `.npz` files + manifest CSV."""
     ds_cfg = config["datasets"][dataset_name]  # type: ignore[index]
@@ -295,8 +351,8 @@ def build_subset_cache(
             videos_dir=project_root / ds_cfg["videos_dir"],
             splits_dir=project_root / ds_cfg["splits_dir"],
             classes=DEFAULT_HMDB_CLASSES,
-            train_per_class=24,
-            test_per_class=10,
+            train_per_class=train_per_class,
+            test_per_class=test_per_class,
             split_num=1,
             seed=seed,
         )
@@ -313,6 +369,7 @@ def build_subset_cache(
         raise ValueError(f"Unsupported dataset: {dataset_name}")
 
     preprocess_mode = "letterbox" if letterbox else "squash"
+    effective_poses = max(2, num_poses) if with_interactions else max(1, num_poses)
     out_dir = project_root / "extracted_features" / "lstm_subsets" / dataset_name
     out_dir.mkdir(parents=True, exist_ok=True)
     # Remove stale .npz files from prior class sets so old classes cannot linger.
@@ -321,8 +378,8 @@ def build_subset_cache(
     manifest_rows: List[Dict[str, object]] = []
 
     LOGGER.info(
-        "[%s] Extracting pose features for %d videos (preprocess=%s) ...",
-        dataset_name, len(items), preprocess_mode,
+        "[%s] Extracting pose features for %d videos (preprocess=%s, num_poses=%d, interactions=%s) ...",
+        dataset_name, len(items), preprocess_mode, effective_poses, with_interactions,
     )
     ok_count = 0
     zero_det_count = 0
@@ -330,7 +387,7 @@ def build_subset_cache(
     with pd_mod.PoseDetector(
         model_path=model_path,
         model_variant=str(pd_cfg.get("model_variant", "full")),
-        num_poses=1,
+        num_poses=effective_poses,
         min_pose_detection_confidence=float(pd_cfg.get("min_pose_detection_confidence", 0.4)),
         min_pose_presence_confidence=float(pd_cfg.get("min_pose_presence_confidence", 0.4)),
         min_tracking_confidence=float(pd_cfg.get("min_tracking_confidence", 0.4)),
@@ -340,7 +397,11 @@ def build_subset_cache(
             vpath = Path(meta["video_path"])
             cls = meta["class_label"]
             res = extract_video_features_in_memory(
-                vpath, detector=detector, target_frames=target_frames, letterbox=letterbox
+                vpath,
+                detector=detector,
+                target_frames=target_frames,
+                letterbox=letterbox,
+                with_interactions=with_interactions,
             )
             if res is None:
                 LOGGER.warning("[%s] Unreadable video skipped: %s", dataset_name, vpath.name)
@@ -356,6 +417,7 @@ def build_subset_cache(
                 detected_mask=res["detected_mask"],
                 detection_rate=np.float32(res["detection_rate"]),
                 preprocess_mode=np.array(preprocess_mode),
+                with_interactions=np.bool_(with_interactions),
             )
             ok_count += 1
             if float(res["detection_rate"]) == 0.0:
@@ -369,7 +431,10 @@ def build_subset_cache(
                 "fps": round(float(res["fps"]), 3),
                 "detection_rate": round(float(res["detection_rate"]), 4),
                 "low_coverage": bool(res["low_coverage"]),
+                "max_persons_detected": int(res["max_persons_detected"]),
+                "two_person_ratio": round(float(res["two_person_ratio"]), 4),
                 "preprocess_mode": preprocess_mode,
+                "with_interactions": bool(with_interactions),
             })
 
             if idx % 50 == 0 or idx == len(items):
@@ -387,7 +452,8 @@ def build_subset_cache(
     fieldnames = [
         "dataset", "class_label", "video_path", "video_stem", "group_id",
         "split", "split_source", "npz_path", "sampled_frames",
-        "raw_frame_count", "fps", "detection_rate", "low_coverage", "preprocess_mode",
+        "raw_frame_count", "fps", "detection_rate", "low_coverage",
+        "max_persons_detected", "two_person_ratio", "preprocess_mode", "with_interactions",
     ]
     with manifest_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
@@ -406,7 +472,11 @@ def main() -> int:
     parser.add_argument("--train-groups", type=int, default=19)
     parser.add_argument("--test-groups", type=int, default=6)
     parser.add_argument("--clips-per-group", type=int, default=3)
+    parser.add_argument("--train-per-class", type=int, default=70)
+    parser.add_argument("--test-per-class", type=int, default=30)
     parser.add_argument("--letterbox", action="store_true", help="Preserve aspect ratio by letterboxing to square.")
+    parser.add_argument("--num-poses", type=int, default=1)
+    parser.add_argument("--with-interactions", action="store_true", help="Extract 2-person tracked interaction features.")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -420,7 +490,11 @@ def main() -> int:
             train_groups_per_class=args.train_groups,
             test_groups_per_class=args.test_groups,
             clips_per_group=args.clips_per_group,
+            train_per_class=args.train_per_class,
+            test_per_class=args.test_per_class,
             letterbox=args.letterbox,
+            num_poses=args.num_poses,
+            with_interactions=args.with_interactions,
         )
     return 0
 

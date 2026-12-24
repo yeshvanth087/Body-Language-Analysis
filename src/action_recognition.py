@@ -196,6 +196,9 @@ def load_manifest_sequences(
     preprocess_mode = "squash"
     if "preprocess_mode" in df.columns and not df["preprocess_mode"].dropna().empty:
         preprocess_mode = str(df["preprocess_mode"].dropna().iloc[0])
+    with_interactions = False
+    if "with_interactions" in df.columns and not df["with_interactions"].dropna().empty:
+        with_interactions = bool(df["with_interactions"].dropna().iloc[0])
 
     return {
         "X": np.stack(sequences, axis=0),
@@ -207,6 +210,7 @@ def load_manifest_sequences(
         "classes": classes,
         "feature_names": kept_feature_names or [],
         "preprocess_mode": preprocess_mode,
+        "with_interactions": with_interactions,
     }
 
 
@@ -495,6 +499,7 @@ def train_and_evaluate(
     val_ratio: float = 0.2,
     seed: int = 42,
     requested_device: str = "auto",
+    select_by: str = "loss",
 ) -> Dict[str, object]:
     """Run one complete, leak-free train/val/test LSTM experiment for `dataset_name`."""
     seed_everything(seed)
@@ -507,6 +512,7 @@ def train_and_evaluate(
     classes: List[str] = data["classes"]  # type: ignore[assignment]
     feature_names: List[str] = data["feature_names"]  # type: ignore[assignment]
     preprocess_mode: str = str(data.get("preprocess_mode", "squash"))
+    with_interactions: bool = bool(data.get("with_interactions", False))
 
     raw_train_idx = np.where(splits == "train")[0]
     test_idx = np.where(splits == "test")[0]
@@ -568,7 +574,7 @@ def train_and_evaluate(
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
 
     history: Dict[str, List[float]] = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": []}
-    best_val_score = (float("-inf"), -1.0)  # minimize val_loss first, break ties with val_acc
+    best_val_score = (-1.0, float("-inf")) if select_by == "f1" else (float("-inf"), -1.0)
     best_epoch = 0
     best_state: Optional[Dict[str, torch.Tensor]] = None
     no_improve = 0
@@ -580,12 +586,13 @@ def train_and_evaluate(
 
         tr_acc = float(accuracy_score(tr_y, tr_p))
         va_acc = float(accuracy_score(va_y, va_p))
+        _, _, va_f1_mac, _ = precision_recall_fscore_support(va_y, va_p, average="macro", zero_division=0)
         history["train_loss"].append(tr_loss)
         history["val_loss"].append(va_loss)
         history["train_acc"].append(tr_acc)
         history["val_acc"].append(va_acc)
 
-        cand = (-va_loss, va_acc)
+        cand = (float(va_f1_mac), -va_loss) if select_by == "f1" else (-va_loss, va_acc)
         if cand > best_val_score:
             best_val_score = cand
             best_epoch = epoch
@@ -622,6 +629,7 @@ def train_and_evaluate(
             "scaler_std": std,
             "temperature": temperature,
             "preprocess_mode": preprocess_mode,
+            "with_interactions": with_interactions,
             "hyperparams": {
                 "input_dim": input_dim,
                 "num_classes": num_classes,
@@ -760,6 +768,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--patience", type=int, default=15)
+    parser.add_argument("--select-by", choices=["loss", "f1"], default="loss")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -798,6 +807,7 @@ def main() -> int:
             patience=args.patience,
             requested_device=args.device,
             seed=args.seed,
+            select_by=args.select_by,
         )
         all_metrics.append(metrics)
 

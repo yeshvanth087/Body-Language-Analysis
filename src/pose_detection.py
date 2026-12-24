@@ -297,6 +297,40 @@ class PoseDetector:
             world_landmarks=world_lms,
         )
 
+    def detect_image_multi(
+        self,
+        bgr_image: np.ndarray,
+        frame_index: int = 0,
+        frame_name: str = "",
+        frame_path: str = "",
+    ) -> List[PoseFrameResult]:
+        """Detect up to `num_poses` distinct people on one BGR image (never mixes landmarks)."""
+        if bgr_image is None or bgr_image.size == 0:
+            return []
+        rgb = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+        result = self._landmarker.detect(mp_image)
+        if not result.pose_landmarks:
+            return []
+
+        empty_world = np.zeros((NUM_LANDMARKS, 5), dtype=np.float32)
+        world_list = result.pose_world_landmarks or []
+        people: List[PoseFrameResult] = []
+        for pid, lm_list in enumerate(result.pose_landmarks):
+            lms = _extract_landmark_array(lm_list)
+            w_lms = _extract_landmark_array(world_list[pid]) if pid < len(world_list) else empty_world.copy()
+            people.append(
+                PoseFrameResult(
+                    frame_index=frame_index,
+                    frame_name=frame_name,
+                    frame_path=frame_path,
+                    detected=True,
+                    landmarks=lms,
+                    world_landmarks=w_lms,
+                )
+            )
+        return people
+
     def detect_frame_file(self, frame_path: Path, frame_index: int = 0) -> PoseFrameResult:
         """Read an image file with OpenCV and run pose detection."""
         img = cv2.imread(str(frame_path))
@@ -394,6 +428,89 @@ def draw_landmarks_on_image(
             cv2.LINE_AA,
         )
     return canvas
+
+
+def _torso_center_2d(landmarks: np.ndarray, min_visibility: float = 0.2) -> Optional[np.ndarray]:
+    """Return robust 2D torso center `(x, y)` from hips/shoulders, or None if unavailable."""
+    core_ids = (11, 12, 23, 24)
+    pts = [landmarks[j, :2] for j in core_ids if landmarks[j, 3] >= min_visibility]
+    if not pts:
+        pts = [landmarks[j, :2] for j in core_ids if np.any(np.abs(landmarks[j, :2]) > 1e-6)]
+    if not pts:
+        return None
+    return np.mean(np.stack(pts, axis=0), axis=0).astype(np.float32)
+
+
+def track_two_person_sequences(
+    per_frame_detections: Sequence[Sequence[PoseFrameResult]],
+    max_match_dist: float = 0.35,
+    min_visibility: float = 0.2,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Track up to 2 consistent person identities across frames without mixing landmarks.
+
+    Uses minimum-distance torso-center assignment (evaluating both direct and
+    swapped pairings on 2-person frames) so Person 0 and Person 1 keep stable IDs.
+
+    Returns:
+        `(lms_a, mask_a, lms_b, mask_b, max_persons_detected)`.
+    """
+    t_len = len(per_frame_detections)
+    lms_a = np.zeros((t_len, NUM_LANDMARKS, 5), dtype=np.float32)
+    lms_b = np.zeros((t_len, NUM_LANDMARKS, 5), dtype=np.float32)
+    mask_a = np.zeros((t_len,), dtype=np.bool_)
+    mask_b = np.zeros((t_len,), dtype=np.bool_)
+    last_centers: List[Optional[np.ndarray]] = [None, None]
+    max_persons = 0
+
+    for t, dets in enumerate(per_frame_detections):
+        valid = [d for d in dets if d.detected]
+        max_persons = max(max_persons, len(valid))
+        if not valid:
+            continue
+
+        # Sort candidates left-to-right by torso X for deterministic initialization.
+        cand_info: List[Tuple[PoseFrameResult, np.ndarray]] = []
+        for d in valid[:2]:
+            c = _torso_center_2d(d.landmarks, min_visibility=min_visibility)
+            if c is None:
+                c = np.array([0.5, 0.5], dtype=np.float32)
+            cand_info.append((d, c))
+        cand_info.sort(key=lambda item: float(item[1][0]))
+
+        if last_centers[0] is None and last_centers[1] is None:
+            lms_a[t], mask_a[t], last_centers[0] = cand_info[0][0].landmarks, True, cand_info[0][1]
+            if len(cand_info) >= 2:
+                lms_b[t], mask_b[t], last_centers[1] = cand_info[1][0].landmarks, True, cand_info[1][1]
+            continue
+
+        if len(cand_info) == 1:
+            d0, c0 = cand_info[0]
+            dist0 = float(np.linalg.norm(c0 - last_centers[0])) if last_centers[0] is not None else float("inf")
+            dist1 = float(np.linalg.norm(c0 - last_centers[1])) if last_centers[1] is not None else float("inf")
+            if dist0 <= dist1:
+                lms_a[t], mask_a[t], last_centers[0] = d0.landmarks, True, c0
+            else:
+                lms_b[t], mask_b[t], last_centers[1] = d0.landmarks, True, c0
+            continue
+
+        # Two detections available: pick minimum-cost assignment (direct vs swapped).
+        (d0, c0), (d1, c1) = cand_info[0], cand_info[1]
+        if last_centers[0] is not None and last_centers[1] is not None:
+            direct = float(np.linalg.norm(c0 - last_centers[0]) + np.linalg.norm(c1 - last_centers[1]))
+            swapped = float(np.linalg.norm(c1 - last_centers[0]) + np.linalg.norm(c0 - last_centers[1]))
+            if swapped < direct:
+                (d0, c0), (d1, c1) = (d1, c1), (d0, c0)
+        elif last_centers[0] is not None:
+            if float(np.linalg.norm(c1 - last_centers[0])) < float(np.linalg.norm(c0 - last_centers[0])):
+                (d0, c0), (d1, c1) = (d1, c1), (d0, c0)
+        elif last_centers[1] is not None:
+            if float(np.linalg.norm(c0 - last_centers[1])) < float(np.linalg.norm(c1 - last_centers[1])):
+                (d0, c0), (d1, c1) = (d1, c1), (d0, c0)
+
+        lms_a[t], mask_a[t], last_centers[0] = d0.landmarks, True, c0
+        lms_b[t], mask_b[t], last_centers[1] = d1.landmarks, True, c1
+
+    return lms_a, mask_a, lms_b, mask_b, max_persons
 
 
 def save_pose_outputs(

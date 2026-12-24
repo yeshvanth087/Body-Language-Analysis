@@ -528,8 +528,12 @@ elif page == "Action Recognition":
         hmdb_preds = report["action_results"].get("hmdb51", [])
         post = report["posture_summary"]
         supported = report.get("supported_classes") or {}
+        uncertainty = report.get("action_uncertainty") or {}
+        inter = report.get("interaction_summary") or {}
         ucf_classes = supported.get("ucf101") or []
         hmdb_classes = supported.get("hmdb51") or []
+        ucf_unc = uncertainty.get("ucf101") or {}
+        hmdb_unc = uncertainty.get("hmdb51") or {}
         det_rate = float(report.get("pose_detection_rate", 0.0))
         det_frames = int(post.get("detected_frames", round(det_rate * int(report.get("analyzed_frames", 0)))))
 
@@ -544,12 +548,24 @@ elif page == "Action Recognition":
         k1, k2, k3, k4 = st.columns(4)
         with k1:
             if ucf_preds:
-                T.render_kpi_card("UCF101 top action", str(ucf_preds[0]["label"]), f"{float(ucf_preds[0]['confidence']) * 100:.1f}% confidence", T.ACCENT_PRIMARY)
+                ucf_val = "Uncertain" if ucf_unc.get("uncertain") else str(ucf_preds[0]["label"])
+                ucf_sub = (
+                    f"Raw top: {ucf_preds[0]['label']} ({float(ucf_preds[0]['confidence']) * 100:.1f}%)"
+                    if ucf_unc.get("uncertain")
+                    else f"{float(ucf_preds[0]['confidence']) * 100:.1f}% confidence"
+                )
+                T.render_kpi_card("UCF101 top action", ucf_val, ucf_sub, T.COLOR_WARNING if ucf_unc.get("uncertain") else T.ACCENT_PRIMARY)
             else:
                 T.render_kpi_card("UCF101 top action", "—", "Unavailable", T.TEXT_MUTED)
         with k2:
             if hmdb_preds:
-                T.render_kpi_card("HMDB51 top action", str(hmdb_preds[0]["label"]), f"{float(hmdb_preds[0]['confidence']) * 100:.1f}% confidence", T.ACCENT_HIGHLIGHT)
+                hmdb_val = "Uncertain" if hmdb_unc.get("uncertain") else str(hmdb_preds[0]["label"])
+                hmdb_sub = (
+                    f"Raw top: {hmdb_preds[0]['label']} ({float(hmdb_preds[0]['confidence']) * 100:.1f}%)"
+                    if hmdb_unc.get("uncertain")
+                    else f"{float(hmdb_preds[0]['confidence']) * 100:.1f}% confidence"
+                )
+                T.render_kpi_card("HMDB51 top action", hmdb_val, hmdb_sub, T.COLOR_WARNING if hmdb_unc.get("uncertain") else T.ACCENT_HIGHLIGHT)
             else:
                 T.render_kpi_card("HMDB51 top action", "—", "Unavailable", T.TEXT_MUTED)
         with k3:
@@ -563,29 +579,63 @@ elif page == "Action Recognition":
             with st.container(border=True):
                 ucf_n = len(ucf_classes) if ucf_classes else "subset"
                 T.render_section_heading("UCF101 BiLSTM model", f"Grouped video-split {ucf_n}-class subset (top 5)")
+                if ucf_unc.get("uncertain"):
+                    st.warning(
+                        f"**{ucf_unc.get('status', 'Action outside supported classes / uncertain prediction.')}**  \n"
+                        + " ".join(str(r) for r in (ucf_unc.get("reasons") or [])),
+                        icon=":material/warning:",
+                    )
                 ui_charts.render_action_bar_chart(ucf_preds, "UCF101", "UCF101 top action prediction confidences", "act_ucf_bar", accent=T.ACCENT_PRIMARY)
                 if ucf_preds:
                     st.dataframe(pd.DataFrame(ucf_preds), width="stretch", hide_index=True, alt="UCF101 prediction table")
                 if ucf_classes:
-                    st.caption(f"Supported classes ({len(ucf_classes)} of 101): {', '.join(ucf_classes)}")
+                    st.caption(f"Supported classes ({len(ucf_classes)} of 101): {', '.join(ucf_classes)} · Does NOT include hug.")
         with c_hmdb:
             with st.container(border=True):
                 hmdb_n = len(hmdb_classes) if hmdb_classes else "subset"
-                T.render_section_heading("HMDB51 BiLSTM model", f"Official Split 1 {hmdb_n}-class baseline subset (top 5)")
+                T.render_section_heading("HMDB51 BiLSTM model", f"Official Split 1 {hmdb_n}-class multi-person subset (top 5)")
+                if hmdb_unc.get("uncertain"):
+                    st.warning(
+                        f"**{hmdb_unc.get('status', 'Action outside supported classes / uncertain prediction.')}**  \n"
+                        + " ".join(str(r) for r in (hmdb_unc.get("reasons") or [])),
+                        icon=":material/warning:",
+                    )
                 ui_charts.render_action_bar_chart(hmdb_preds, "HMDB51", "HMDB51 top action prediction confidences", "act_hmdb_bar", accent=T.ACCENT_HIGHLIGHT)
                 if hmdb_preds:
                     st.dataframe(pd.DataFrame(hmdb_preds), width="stretch", hide_index=True, alt="HMDB51 prediction table")
                 if hmdb_classes:
-                    st.caption(f"Supported classes ({len(hmdb_classes)} of 51): {', '.join(hmdb_classes)} · Baseline pose-only accuracy is limited (~34%).")
+                    st.caption(f"Supported classes ({len(hmdb_classes)} of 51): {', '.join(hmdb_classes)} · Kept separate from UCF101 (never merged).")
 
         st.info(
-            "Both classifiers are closed-set subset models — they always score only their supported classes listed above. Videos showing other actions will map to the closest kinematic match.",
+            "Both classifiers are closed-set subset models evaluated independently — probabilities are never merged across UCF101 and HMDB51. Actions outside a model's supported classes are flagged as uncertain when confidence/OOD checks trigger.",
             icon=":material/info:",
         )
 
         with st.container(border=True):
             T.render_section_heading("Confidence comparison chart", "Separate UCF101 and HMDB51 class confidence scores side by side")
             ui_charts.render_action_comparison_chart(ucf_preds, hmdb_preds)
+
+        if inter:
+            with st.container(border=True):
+                max_p = int(inter.get("max_persons_detected", 0))
+                two_n = int(inter.get("two_person_frames", 0))
+                two_pct = float(inter.get("two_person_ratio", 0.0)) * 100.0
+                T.render_section_heading(
+                    "Multi-person & interaction cues",
+                    f"Max persons detected: {max_p} · Two-person tracked frames: {two_n} / {report['analyzed_frames']} ({two_pct:.1f}%)",
+                )
+                if two_n > 0:
+                    i1, i2, i3, i4 = st.columns(4)
+                    with i1:
+                        T.render_kpi_card("Torso distance", f"{inter.get('mean_torso_distance')} norm", f"Min: {inter.get('min_torso_distance')}", T.ACCENT_PRIMARY)
+                    with i2:
+                        T.render_kpi_card("Shoulder distance", f"{inter.get('mean_shoulder_distance')} norm", f"Orient cos: {inter.get('mean_torso_orient_cos')}", T.ACCENT_SECONDARY)
+                    with i3:
+                        T.render_kpi_card("Arm wrap score", f"{float(inter.get('mean_arm_wrap_score', 0.0)):.2f}", f"Rel speed: {inter.get('mean_rel_body_speed')} norm/s", T.ACCENT_HIGHLIGHT)
+                    with i4:
+                        T.render_kpi_card("Close contact", f"{float(inter.get('close_contact_ratio', 0.0)) * 100:.1f}%", f"Duration: {inter.get('close_contact_duration_sec')} s", T.COLOR_SUCCESS)
+                else:
+                    st.caption("Single-person scene (or <2 simultaneous skeletons detected). Two-person interaction metrics are inactive.")
 
         T.render_section_heading("Body language & posture indicators", f"Derived from {det_frames} / {report['analyzed_frames']} pose-detected frames ({det_rate * 100:.1f}% coverage)")
         b1, b2 = st.columns([1.2, 1.0])

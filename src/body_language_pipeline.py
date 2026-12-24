@@ -59,6 +59,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src import action_recognition as ar  # noqa: E402
 from src import emotion_recognition as er  # noqa: E402
 from src import feature_extraction as fe  # noqa: E402
+from src import interaction_features as ife  # noqa: E402
 from src import pose_detection as pd_mod  # noqa: E402
 
 LOGGER = logging.getLogger("body_language_pipeline")
@@ -96,15 +97,65 @@ def _load_lstm_checkpoint(ckpt_path: Path, device: torch.device) -> Optional[Dic
         "seq_len": int(hp["seq_len"]),
         "temperature": float(ckpt.get("temperature", 1.0)),
         "preprocess_mode": str(ckpt.get("preprocess_mode", "squash")),
+        "with_interactions": bool(ckpt.get("with_interactions", False)),
     }
 
 
-def _predict_lstm_action(
+def _evaluate_action_uncertainty(
+    probs: np.ndarray,
+    scaled_logits: np.ndarray,
+    dataset_name: str,
+    pose_detection_rate: float,
+    two_person_ratio: float = 0.0,
+    close_contact_ratio: float = 0.0,
+    has_hug_class: bool = False,
+) -> Dict[str, object]:
+    """Compute validation-calibrated OOD & uncertainty diagnostics (never alters labels)."""
+    k = max(len(probs), 2)
+    sorted_p = np.sort(probs)[::-1]
+    max_p = float(sorted_p[0])
+    margin = float(sorted_p[0] - sorted_p[1]) if len(sorted_p) > 1 else max_p
+    norm_ent = float(-(probs * np.log(np.clip(probs, 1e-8, 1.0))).sum() / np.log(k))
+    # Energy score E(x) = -logsumexp(logits / T) (higher => less in-distribution support).
+    max_l = float(np.max(scaled_logits))
+    energy = float(-(max_l + np.log(np.sum(np.exp(scaled_logits - max_l)))))
+
+    reasons: List[str] = []
+    if pose_detection_rate < 0.25:
+        reasons.append(f"Low pose coverage ({pose_detection_rate * 100:.0f}%).")
+    if max_p < 0.50:
+        reasons.append(f"Low top confidence ({max_p * 100:.1f}%).")
+    if margin < 0.15:
+        reasons.append(f"Top two classes are too close (margin {margin * 100:.1f}%).")
+    if norm_ent > 0.62:
+        reasons.append(f"High prediction entropy ({norm_ent:.2f}).")
+    if dataset_name == "ucf101" and energy > -3.35:
+        reasons.append(f"Out-of-distribution energy score ({energy:.2f} > -3.35).")
+    if not has_hug_class and two_person_ratio >= 0.25 and close_contact_ratio >= 0.20:
+        reasons.append("Close two-person interaction detected (not covered by this single-person subset).")
+
+    uncertain = len(reasons) > 0
+    return {
+        "uncertain": uncertain,
+        "status": (
+            "Action outside supported classes / uncertain prediction."
+            if uncertain
+            else "Supported class prediction"
+        ),
+        "max_confidence": round(max_p, 4),
+        "margin": round(margin, 4),
+        "normalized_entropy": round(norm_ent, 4),
+        "energy": round(energy, 3),
+        "reasons": reasons,
+    }
+
+
+def _predict_lstm_action_with_diagnostics(
     bundle: Dict[str, object],
     frame_df: pd.DataFrame,
     device: torch.device,
     top_k: int = 5,
-) -> List[Dict[str, object]]:
+) -> Tuple[List[Dict[str, object]], np.ndarray, np.ndarray]:
     feat_names: List[str] = bundle["feature_names"]  # type: ignore[assignment]
     seq_len: int = int(bundle["seq_len"])  # type: ignore[arg-type]
     mean: np.ndarray = bundle["scaler_mean"]  # type: ignore[assignment]
@@ -127,14 +178,27 @@ def _predict_lstm_action(
                 logits = model(x_t, l_t)
         else:
             logits = model(x_t, l_t)
-        probs = torch.softmax(logits.float() / temperature, dim=1).squeeze(0).cpu().numpy()
+        scaled_logits_t = logits.float() / temperature
+        probs = torch.softmax(scaled_logits_t, dim=1).squeeze(0).cpu().numpy()
+        scaled_logits = scaled_logits_t.squeeze(0).cpu().numpy()
 
     ranked = sorted(
         ((classes[i], float(probs[i])) for i in range(len(classes))),
         key=lambda kv: kv[1],
         reverse=True,
     )
-    return [{"label": lbl, "confidence": round(score, 4)} for lbl, score in ranked[:top_k]]
+    preds = [{"label": lbl, "confidence": round(score, 4)} for lbl, score in ranked[:top_k]]
+    return preds, probs, scaled_logits
+
+
+def _predict_lstm_action(
+    bundle: Dict[str, object],
+    frame_df: pd.DataFrame,
+    device: torch.device,
+    top_k: int = 5,
+) -> List[Dict[str, object]]:
+    preds, _, _ = _predict_lstm_action_with_diagnostics(bundle, frame_df, device, top_k=top_k)
+    return preds
 
 
 def _derive_bbox_from_landmarks(
@@ -540,66 +604,122 @@ def analyze_video(
     # 2. Load LSTM checkpoints first so each model runs with its exact training resize mode.
     pose_model_path = PROJECT_ROOT / "models" / "mediapipe" / "pose_landmarker_full.task"
     disp_poses: List[pd_mod.PoseFrameResult] = []
-    lstm_df_by_mode: Dict[str, pd.DataFrame] = {}
+    disp_poses_secondary: List[pd_mod.PoseFrameResult] = []
+    lstm_df_by_key: Dict[Tuple[str, bool], pd.DataFrame] = {}
 
     lstm_bundles: Dict[str, Dict[str, object]] = {}
-    needed_modes: List[str] = []
+    needed_keys: List[Tuple[str, bool]] = []
     for ds_name in ("ucf101", "hmdb51"):
         b = _load_lstm_checkpoint(PROJECT_ROOT / "models" / f"action_lstm_{ds_name}.pt", device)
         if b is not None:
             lstm_bundles[ds_name] = b
-            mode = str(b.get("preprocess_mode", "squash"))
-            if mode not in needed_modes:
-                needed_modes.append(mode)
+            key = (str(b.get("preprocess_mode", "squash")), bool(b.get("with_interactions", False)))
+            if key not in needed_keys:
+                needed_keys.append(key)
 
-    # MediaPipe Pose Landmarker (CPU):
-    #   - Display/posture uses letterboxed square frames so joint & torso angles stay
-    #     geometrically accurate on portrait (9:16), square, and widescreen (16:9) videos;
+    # MediaPipe Multi-Person Pose Landmarker (CPU, num_poses=2):
+    #   - Display/posture uses letterboxed square frames so joint, torso, and two-person
+    #     interaction angles stay geometrically accurate on portrait/widescreen videos;
     #     overlay/bbox coordinates are un-padded back to the original aspect ratio.
-    #   - Each LSTM runs with its exact training resize mode ("letterbox" or legacy "squash").
-    disp_poses_sq: List[pd_mod.PoseFrameResult] = []
+    #   - Preserves distinct Person 0 and Person 1 tracks across frames without mixing.
+    #   - Each LSTM runs with its exact training resize mode & interaction-feature schema.
+    disp_multi_sq: List[List[pd_mod.PoseFrameResult]] = []
+    disp_dt = max(1e-3, max(1, frame_interval) / raw_fps)
     lstm_dt = max(1e-3, (total_raw / max(len(lstm_frames), 1)) / raw_fps)
     with pd_mod.PoseDetector(
         model_path=pose_model_path,
+        num_poses=2,
         min_pose_detection_confidence=0.4,
         min_pose_presence_confidence=0.4,
         min_tracking_confidence=0.4,
         auto_download=False,
     ) as detector:
         for i, fr in enumerate(display_frames):
-            res_sq = detector.detect_image(pd_mod.letterbox_to_square(fr, 224), i, f"d{i:04d}")
-            disp_poses_sq.append(res_sq)
-            disp_poses.append(_unletterbox_pose_result(res_sq, orig_w, orig_h, size=224))
-        for mode in needed_modes:
-            m_poses: List[pd_mod.PoseFrameResult] = []
-            for i, fr in enumerate(lstm_frames):
-                pre = (
-                    pd_mod.letterbox_to_square(fr, 224)
-                    if mode == "letterbox"
-                    else cv2.resize(fr, (224, 224), interpolation=cv2.INTER_AREA)
-                )
-                m_poses.append(detector.detect_image(pre, i, f"l{i:04d}"))
-            m_lms = np.stack([r.landmarks for r in m_poses], axis=0)
-            m_mask = np.array([r.detected for r in m_poses], dtype=np.bool_)
-            m_feat = fe.extract_features_from_sequence(m_lms, m_mask, dt_sec=lstm_dt, min_visibility=0.3)
-            lstm_df_by_mode[mode] = m_feat["frame_df"]  # type: ignore[assignment]
+            multi_sq = detector.detect_image_multi(pd_mod.letterbox_to_square(fr, 224), i, f"d{i:04d}")
+            disp_multi_sq.append(multi_sq)
+            if multi_sq:
+                disp_poses.append(_unletterbox_pose_result(multi_sq[0], orig_w, orig_h, size=224))
+                if len(multi_sq) >= 2:
+                    disp_poses_secondary.append(_unletterbox_pose_result(multi_sq[1], orig_w, orig_h, size=224))
+                else:
+                    disp_poses_secondary.append(
+                        pd_mod.PoseFrameResult(i, f"d{i:04d}", "", False, np.zeros((33, 5), np.float32), np.zeros((33, 5), np.float32))
+                    )
+            else:
+                empty_arr = np.zeros((33, 5), np.float32)
+                disp_poses.append(pd_mod.PoseFrameResult(i, f"d{i:04d}", "", False, empty_arr, empty_arr.copy()))
+                disp_poses_secondary.append(pd_mod.PoseFrameResult(i, f"d{i:04d}", "", False, empty_arr.copy(), empty_arr.copy()))
 
-    # 3. Display timeline & posture summary (computed from aspect-ratio-true square landmarks).
-    disp_lms = np.stack([r.landmarks for r in disp_poses_sq], axis=0)
-    disp_mask = np.array([r.detected for r in disp_poses_sq], dtype=np.bool_)
-    disp_dt = max(1e-3, max(1, frame_interval) / raw_fps)
+        for mode, with_inter in needed_keys:
+            if with_inter:
+                m_multi: List[List[pd_mod.PoseFrameResult]] = []
+                for i, fr in enumerate(lstm_frames):
+                    pre = (
+                        pd_mod.letterbox_to_square(fr, 224)
+                        if mode == "letterbox"
+                        else cv2.resize(fr, (224, 224), interpolation=cv2.INTER_AREA)
+                    )
+                    m_multi.append(detector.detect_image_multi(pre, i, f"l{i:04d}"))
+                la, ma, lb, mb, _ = pd_mod.track_two_person_sequences(m_multi)
+                if int(mb.sum()) > int(ma.sum()):
+                    prim_l, prim_m = lb, mb
+                else:
+                    prim_l, prim_m = la, ma
+                m_feat = fe.extract_features_from_sequence(prim_l, prim_m, dt_sec=lstm_dt, min_visibility=0.3)
+                m_inter = ife.extract_interaction_features(la, ma, lb, mb, dt_sec=lstm_dt, min_visibility=0.25)
+                lstm_df_by_key[(mode, True)] = pd.concat(
+                    [m_feat["frame_df"].reset_index(drop=True), m_inter.reset_index(drop=True)],  # type: ignore[union-attr]
+                    axis=1,
+                )
+            else:
+                m_poses: List[pd_mod.PoseFrameResult] = []
+                for i, fr in enumerate(lstm_frames):
+                    pre = (
+                        pd_mod.letterbox_to_square(fr, 224)
+                        if mode == "letterbox"
+                        else cv2.resize(fr, (224, 224), interpolation=cv2.INTER_AREA)
+                    )
+                    m_poses.append(detector.detect_image(pre, i, f"l{i:04d}"))
+                m_lms = np.stack([r.landmarks for r in m_poses], axis=0)
+                m_mask = np.array([r.detected for r in m_poses], dtype=np.bool_)
+                m_feat = fe.extract_features_from_sequence(m_lms, m_mask, dt_sec=lstm_dt, min_visibility=0.3)
+                lstm_df_by_key[(mode, False)] = m_feat["frame_df"]  # type: ignore[assignment]
+
+    # 3. Display timeline, tracked multi-person posture & two-person interaction features.
+    d_lms_a, d_mask_a, d_lms_b, d_mask_b, max_persons_det = pd_mod.track_two_person_sequences(disp_multi_sq)
+    if int(d_mask_b.sum()) > int(d_mask_a.sum()):
+        disp_lms, disp_mask = d_lms_b, d_mask_b
+    else:
+        disp_lms, disp_mask = d_lms_a, d_mask_a
     disp_feat = fe.extract_features_from_sequence(disp_lms, disp_mask, dt_sec=disp_dt, min_visibility=0.3)
     timeline_df_full: pd.DataFrame = disp_feat["frame_df"]  # type: ignore[assignment]
     det_rate = float(disp_feat["detection_rate"])
     posture_summary = _summarize_posture_cues(timeline_df_full, det_rate)
 
-    # 4. Separate Action Recognition results (UCF101 LSTM & HMDB51 LSTM).
+    inter_df = ife.extract_interaction_features(d_lms_a, d_mask_a, d_lms_b, d_mask_b, dt_sec=disp_dt, min_visibility=0.25)
+    interaction_summary = ife.summarize_interaction_features(inter_df, dt_sec=disp_dt, max_persons_detected=max_persons_det)
+    two_person_ratio = float(interaction_summary["two_person_ratio"])
+    close_contact_ratio = float(interaction_summary["close_contact_ratio"])
+
+    # 4. Separate Action Recognition results + honest OOD/uncertainty diagnostics.
     action_results: Dict[str, List[Dict[str, object]]] = {}
+    action_uncertainty: Dict[str, Dict[str, object]] = {}
     supported_classes: Dict[str, List[str]] = {}
     for ds_name, bundle in lstm_bundles.items():
-        mode = str(bundle.get("preprocess_mode", "squash"))
-        supported_classes[ds_name] = list(bundle["classes"])  # type: ignore[arg-type]
-        action_results[ds_name] = _predict_lstm_action(bundle, lstm_df_by_mode[mode], device, top_k=5)
+        key = (str(bundle.get("preprocess_mode", "squash")), bool(bundle.get("with_interactions", False)))
+        cls_list = list(bundle["classes"])  # type: ignore[arg-type]
+        supported_classes[ds_name] = cls_list
+        preds, probs, s_logits = _predict_lstm_action_with_diagnostics(bundle, lstm_df_by_key[key], device, top_k=5)
+        action_results[ds_name] = preds
+        action_uncertainty[ds_name] = _evaluate_action_uncertainty(
+            probs=probs,
+            scaled_logits=s_logits,
+            dataset_name=ds_name,
+            pose_detection_rate=det_rate,
+            two_person_ratio=two_person_ratio,
+            close_contact_ratio=close_contact_ratio,
+            has_hug_class=any(c.lower() == "hug" for c in cls_list),
+        )
     lstm_bundles.clear()
     gc.collect()
     if device.type == "cuda":
@@ -713,6 +833,9 @@ def analyze_video(
     timeline_csv = out_video_dir / "timeline.csv"
     timeline_df.to_csv(timeline_csv, index=False)
 
+    inter_timeline_csv = out_video_dir / "interaction_timeline.csv"
+    inter_df.to_csv(inter_timeline_csv, index=False)
+
     emo_timeline_csv = out_video_dir / "emotion_timeline.csv"
     pd.DataFrame(emo_timeline_rows).to_csv(emo_timeline_csv, index=False)
 
@@ -737,6 +860,8 @@ def analyze_video(
             canvas = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
             if show_landmarks:
                 canvas = pd_mod.draw_landmarks_on_image(canvas, disp_poses[f_i], visibility_threshold=0.3)
+                if f_i < len(disp_poses_secondary) and disp_poses_secondary[f_i].detected:
+                    canvas = pd_mod.draw_landmarks_on_image(canvas, disp_poses_secondary[f_i], visibility_threshold=0.3)
 
             if last_emotic is not None:
                 sx, sy = out_w / orig_w, out_h / orig_h
@@ -786,12 +911,15 @@ def analyze_video(
         "frame_interval": frame_interval,
         "pose_detection_rate": round(det_rate, 4),
         "posture_summary": posture_summary,
+        "interaction_summary": interaction_summary,
         # Strictly separated action and emotion sections:
         "action_results": action_results,
+        "action_uncertainty": action_uncertainty,
         "supported_classes": supported_classes,
         "emotion_results": emotion_results,
         "outputs": {
             "timeline_csv": str(timeline_csv),
+            "interaction_timeline_csv": str(inter_timeline_csv),
             "emotion_timeline_csv": str(emo_timeline_csv),
             "annotated_video": str(annotated_mp4) if annotated_mp4 else None,
         },

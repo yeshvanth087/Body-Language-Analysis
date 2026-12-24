@@ -94,6 +94,8 @@ def _load_lstm_checkpoint(ckpt_path: Path, device: torch.device) -> Optional[Dic
         "scaler_mean": np.asarray(ckpt["scaler_mean"], dtype=np.float32),
         "scaler_std": np.asarray(ckpt["scaler_std"], dtype=np.float32),
         "seq_len": int(hp["seq_len"]),
+        "temperature": float(ckpt.get("temperature", 1.0)),
+        "preprocess_mode": str(ckpt.get("preprocess_mode", "squash")),
     }
 
 
@@ -109,6 +111,7 @@ def _predict_lstm_action(
     std: np.ndarray = bundle["scaler_std"]  # type: ignore[assignment]
     classes: List[str] = bundle["classes"]  # type: ignore[assignment]
     model: torch.nn.Module = bundle["model"]  # type: ignore[assignment]
+    temperature: float = max(0.1, float(bundle.get("temperature", 1.0)))  # type: ignore[arg-type]
 
     mat = frame_df[feat_names].to_numpy(dtype=np.float32)
     mat = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
@@ -124,7 +127,7 @@ def _predict_lstm_action(
                 logits = model(x_t, l_t)
         else:
             logits = model(x_t, l_t)
-        probs = torch.softmax(logits.float(), dim=1).squeeze(0).cpu().numpy()
+        probs = torch.softmax(logits.float() / temperature, dim=1).squeeze(0).cpu().numpy()
 
     ranked = sorted(
         ((classes[i], float(probs[i])) for i in range(len(classes))),
@@ -159,7 +162,33 @@ def _derive_bbox_from_landmarks(
     return [bx1, by1, bx2, by2]
 
 
+def _unletterbox_pose_result(
+    frame_res: pd_mod.PoseFrameResult, orig_w: int, orig_h: int, size: int = 224
+) -> pd_mod.PoseFrameResult:
+    """Map letterboxed square normalized `(x, y)` landmarks back to original image `[0, 1]`."""
+    if not frame_res.detected or orig_w <= 0 or orig_h <= 0:
+        return frame_res
+    scale = float(size) / float(max(orig_w, orig_h))
+    new_w = max(1, int(round(orig_w * scale)))
+    new_h = max(1, int(round(orig_h * scale)))
+    x_off = (size - new_w) // 2
+    y_off = (size - new_h) // 2
+
+    unpadded = frame_res.landmarks.copy()
+    unpadded[:, 0] = np.clip((unpadded[:, 0] * size - x_off) / float(new_w), 0.0, 1.0)
+    unpadded[:, 1] = np.clip((unpadded[:, 1] * size - y_off) / float(new_h), 0.0, 1.0)
+    return pd_mod.PoseFrameResult(
+        frame_index=frame_res.frame_index,
+        frame_name=frame_res.frame_name,
+        frame_path=frame_res.frame_path,
+        detected=frame_res.detected,
+        landmarks=unpadded,
+        world_landmarks=frame_res.world_landmarks,
+    )
+
+
 def _summarize_posture_cues(frame_df: pd.DataFrame, detection_rate: float) -> Dict[str, object]:
+    """Summarize posture & movement strictly from valid detected frames (no zero-pad bias)."""
     if frame_df.empty or detection_rate == 0.0:
         return {
             "posture_label": "No person detected",
@@ -168,14 +197,49 @@ def _summarize_posture_cues(frame_df: pd.DataFrame, detection_rate: float) -> Di
             "mean_wrist_wrist_dist": 0.0,
             "hand_to_face_ratio": 0.0,
             "movement_level": "unknown",
+            "detected_frames": 0,
+            "valid_speed_frames": 0,
         }
-    inc = float(frame_df["torso_inclination_deg"].mean())
-    spd = float(frame_df["body_speed_mean"].mean())
-    ww = float(frame_df["dist_wrist_wrist"].mean())
-    h2f = float(((frame_df["dist_l_wrist_nose"] < 0.6) | (frame_df["dist_r_wrist_nose"] < 0.6)).mean())
+
+    if "is_detected" in frame_df.columns:
+        det_mask = frame_df["is_detected"].to_numpy(dtype=np.float32) > 0.5
+    else:
+        det_mask = np.ones(len(frame_df), dtype=bool)
+
+    det_df = frame_df.loc[det_mask]
+    det_count = int(det_mask.sum())
+    if det_df.empty:
+        return {
+            "posture_label": "No person detected",
+            "mean_torso_inclination_deg": 0.0,
+            "mean_body_speed": 0.0,
+            "mean_wrist_wrist_dist": 0.0,
+            "hand_to_face_ratio": 0.0,
+            "movement_level": "unknown",
+            "detected_frames": 0,
+            "valid_speed_frames": 0,
+        }
+
+    inc = float(det_df["torso_inclination_deg"].mean())
+    ww = float(det_df["dist_wrist_wrist"].mean())
+    h2f = float(((det_df["dist_l_wrist_nose"] < 0.6) | (det_df["dist_r_wrist_nose"] < 0.6)).mean())
+
+    # Compute speed strictly over consecutive detected frame pairs (excludes frame 0 dummy 0.0
+    # and excludes linearly interpolated missing-frame gaps).
+    if len(det_mask) > 1:
+        consec_det = np.zeros(len(det_mask), dtype=bool)
+        consec_det[1:] = det_mask[1:] & det_mask[:-1]
+    else:
+        consec_det = np.zeros(len(det_mask), dtype=bool)
+    valid_speed_count = int(consec_det.sum())
+    if valid_speed_count > 0:
+        spd = float(frame_df.loc[consec_det, "body_speed_mean"].mean())
+        movement = "Low / calm" if spd < 1.0 else ("Moderate" if spd < 2.8 else "High / dynamic")
+    else:
+        spd = 0.0
+        movement = "insufficient frames"
 
     posture = "Upright posture" if inc < 20.0 else ("Forward/tilted lean" if inc < 45.0 else "Strong bend/crouch")
-    movement = "Low / calm" if spd < 1.0 else ("Moderate" if spd < 2.8 else "High / dynamic")
     return {
         "posture_label": posture,
         "mean_torso_inclination_deg": round(inc, 2),
@@ -183,6 +247,8 @@ def _summarize_posture_cues(frame_df: pd.DataFrame, detection_rate: float) -> Di
         "mean_wrist_wrist_dist": round(ww, 3),
         "hand_to_face_ratio": round(h2f, 3),
         "movement_level": movement,
+        "detected_frames": det_count,
+        "valid_speed_frames": valid_speed_count,
     }
 
 
@@ -260,7 +326,17 @@ def _decode_video_uniform_and_display(
                     disp_h, disp_w = disp_fr.shape[:2]
                 disp_map[idx] = disp_fr
             if idx in lstm_needed:
-                lstm_map[idx] = cv2.resize(frame, (224, 224), interpolation=cv2.INTER_AREA)
+                # Preserve aspect ratio up to 480px so each model can apply its own
+                # exact training resize mode ("letterbox" or legacy "squash").
+                if max(fh, fw) > 480:
+                    ls = 480.0 / float(max(fh, fw))
+                    lstm_map[idx] = cv2.resize(
+                        frame,
+                        (max(1, int(round(fw * ls))), max(1, int(round(fh * ls)))),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                else:
+                    lstm_map[idx] = frame
             idx += 1
             total_raw = idx
 
@@ -461,10 +537,28 @@ def analyze_video(
         max_display_frames=max_frames,
     )
 
-    # 2. MediaPipe Pose Landmarker (CPU) on both frame sets.
+    # 2. Load LSTM checkpoints first so each model runs with its exact training resize mode.
     pose_model_path = PROJECT_ROOT / "models" / "mediapipe" / "pose_landmarker_full.task"
     disp_poses: List[pd_mod.PoseFrameResult] = []
-    lstm_poses: List[pd_mod.PoseFrameResult] = []
+    lstm_df_by_mode: Dict[str, pd.DataFrame] = {}
+
+    lstm_bundles: Dict[str, Dict[str, object]] = {}
+    needed_modes: List[str] = []
+    for ds_name in ("ucf101", "hmdb51"):
+        b = _load_lstm_checkpoint(PROJECT_ROOT / "models" / f"action_lstm_{ds_name}.pt", device)
+        if b is not None:
+            lstm_bundles[ds_name] = b
+            mode = str(b.get("preprocess_mode", "squash"))
+            if mode not in needed_modes:
+                needed_modes.append(mode)
+
+    # MediaPipe Pose Landmarker (CPU):
+    #   - Display/posture uses letterboxed square frames so joint & torso angles stay
+    #     geometrically accurate on portrait (9:16), square, and widescreen (16:9) videos;
+    #     overlay/bbox coordinates are un-padded back to the original aspect ratio.
+    #   - Each LSTM runs with its exact training resize mode ("letterbox" or legacy "squash").
+    disp_poses_sq: List[pd_mod.PoseFrameResult] = []
+    lstm_dt = max(1e-3, (total_raw / max(len(lstm_frames), 1)) / raw_fps)
     with pd_mod.PoseDetector(
         model_path=pose_model_path,
         min_pose_detection_confidence=0.4,
@@ -473,37 +567,43 @@ def analyze_video(
         auto_download=False,
     ) as detector:
         for i, fr in enumerate(display_frames):
-            disp_poses.append(
-                detector.detect_image(cv2.resize(fr, (224, 224), interpolation=cv2.INTER_AREA), i, f"d{i:04d}")
-            )
-        for i, fr in enumerate(lstm_frames):
-            lstm_poses.append(detector.detect_image(fr, i, f"l{i:04d}"))
+            res_sq = detector.detect_image(pd_mod.letterbox_to_square(fr, 224), i, f"d{i:04d}")
+            disp_poses_sq.append(res_sq)
+            disp_poses.append(_unletterbox_pose_result(res_sq, orig_w, orig_h, size=224))
+        for mode in needed_modes:
+            m_poses: List[pd_mod.PoseFrameResult] = []
+            for i, fr in enumerate(lstm_frames):
+                pre = (
+                    pd_mod.letterbox_to_square(fr, 224)
+                    if mode == "letterbox"
+                    else cv2.resize(fr, (224, 224), interpolation=cv2.INTER_AREA)
+                )
+                m_poses.append(detector.detect_image(pre, i, f"l{i:04d}"))
+            m_lms = np.stack([r.landmarks for r in m_poses], axis=0)
+            m_mask = np.array([r.detected for r in m_poses], dtype=np.bool_)
+            m_feat = fe.extract_features_from_sequence(m_lms, m_mask, dt_sec=lstm_dt, min_visibility=0.3)
+            lstm_df_by_mode[mode] = m_feat["frame_df"]  # type: ignore[assignment]
 
-    # 3. Feature extraction: display timeline + training-aligned LSTM sequence.
-    disp_lms = np.stack([r.landmarks for r in disp_poses], axis=0)
-    disp_mask = np.array([r.detected for r in disp_poses], dtype=np.bool_)
+    # 3. Display timeline & posture summary (computed from aspect-ratio-true square landmarks).
+    disp_lms = np.stack([r.landmarks for r in disp_poses_sq], axis=0)
+    disp_mask = np.array([r.detected for r in disp_poses_sq], dtype=np.bool_)
     disp_dt = max(1e-3, max(1, frame_interval) / raw_fps)
     disp_feat = fe.extract_features_from_sequence(disp_lms, disp_mask, dt_sec=disp_dt, min_visibility=0.3)
     timeline_df_full: pd.DataFrame = disp_feat["frame_df"]  # type: ignore[assignment]
     det_rate = float(disp_feat["detection_rate"])
     posture_summary = _summarize_posture_cues(timeline_df_full, det_rate)
 
-    lstm_lms = np.stack([r.landmarks for r in lstm_poses], axis=0)
-    lstm_mask = np.array([r.detected for r in lstm_poses], dtype=np.bool_)
-    lstm_dt = max(1e-3, (total_raw / max(len(lstm_frames), 1)) / raw_fps)
-    lstm_feat = fe.extract_features_from_sequence(lstm_lms, lstm_mask, dt_sec=lstm_dt, min_visibility=0.3)
-    lstm_df: pd.DataFrame = lstm_feat["frame_df"]  # type: ignore[assignment]
-
     # 4. Separate Action Recognition results (UCF101 LSTM & HMDB51 LSTM).
     action_results: Dict[str, List[Dict[str, object]]] = {}
-    for ds_name in ("ucf101", "hmdb51"):
-        bundle = _load_lstm_checkpoint(PROJECT_ROOT / "models" / f"action_lstm_{ds_name}.pt", device)
-        if bundle is not None:
-            action_results[ds_name] = _predict_lstm_action(bundle, lstm_df, device, top_k=5)
-            del bundle
-            gc.collect()
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
+    supported_classes: Dict[str, List[str]] = {}
+    for ds_name, bundle in lstm_bundles.items():
+        mode = str(bundle.get("preprocess_mode", "squash"))
+        supported_classes[ds_name] = list(bundle["classes"])  # type: ignore[arg-type]
+        action_results[ds_name] = _predict_lstm_action(bundle, lstm_df_by_mode[mode], device, top_k=5)
+    lstm_bundles.clear()
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
     # 5. Apparent-Emotion Recognition (EMOTIC) using person bbox crops.
     emotion_results: Dict[str, object] = {
@@ -688,6 +788,7 @@ def analyze_video(
         "posture_summary": posture_summary,
         # Strictly separated action and emotion sections:
         "action_results": action_results,
+        "supported_classes": supported_classes,
         "emotion_results": emotion_results,
         "outputs": {
             "timeline_csv": str(timeline_csv),

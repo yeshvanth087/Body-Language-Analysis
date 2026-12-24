@@ -189,6 +189,23 @@ def ensure_model_file(
     return model_path
 
 
+def letterbox_to_square(bgr_image: np.ndarray, size: int = 224) -> np.ndarray:
+    """Resize preserving aspect ratio and pad to `(size, size)` square (no distortion)."""
+    h, w = bgr_image.shape[:2]
+    if h == 0 or w == 0:
+        return np.zeros((size, size, 3), dtype=np.uint8)
+    scale = float(size) / float(max(h, w))
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    resized = cv2.resize(bgr_image, (new_w, new_h), interpolation=interp)
+    canvas = np.zeros((size, size, 3), dtype=bgr_image.dtype)
+    y_off = (size - new_h) // 2
+    x_off = (size - new_w) // 2
+    canvas[y_off : y_off + new_h, x_off : x_off + new_w] = resized
+    return canvas
+
+
 def _extract_landmark_array(lm_list: Sequence[object]) -> np.ndarray:
     """Convert MediaPipe NormalizedLandmark/Landmark list to `(33, 5)` float32 array."""
     arr = np.zeros((NUM_LANDMARKS, 5), dtype=np.float32)

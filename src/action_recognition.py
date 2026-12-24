@@ -193,6 +193,10 @@ def load_manifest_sequences(
         groups.append(str(row["group_id"]))
         stems.append(str(row["video_stem"]))
 
+    preprocess_mode = "squash"
+    if "preprocess_mode" in df.columns and not df["preprocess_mode"].dropna().empty:
+        preprocess_mode = str(df["preprocess_mode"].dropna().iloc[0])
+
     return {
         "X": np.stack(sequences, axis=0),
         "lengths": np.array(lengths, dtype=np.int64),
@@ -202,6 +206,7 @@ def load_manifest_sequences(
         "stems": np.array(stems),
         "classes": classes,
         "feature_names": kept_feature_names or [],
+        "preprocess_mode": preprocess_mode,
     }
 
 
@@ -268,8 +273,12 @@ class SequenceDataset(Dataset):
         seq = self.X[idx].copy()
         L = int(self.lengths[idx])
         if self.augment and L > 0:
-            # Lightweight Gaussian jitter improves generalization on small subsets.
-            seq[:L] += np.random.normal(0.0, 0.05, size=seq[:L].shape).astype(np.float32)
+            # Gaussian jitter + random frame dropout prevent overfitting and
+            # stop the LSTM from exploiting low pose detection as a class shortcut.
+            seq[:L] += np.random.normal(0.0, 0.04, size=seq[:L].shape).astype(np.float32)
+            drop_mask = np.random.rand(L) < 0.12
+            if drop_mask.any() and not drop_mask.all():
+                seq[:L][drop_mask] = 0.0
         return torch.from_numpy(seq), L, int(self.y[idx])
 
 
@@ -437,6 +446,35 @@ def plot_confusion_matrix(
     plt.close(fig)
 
 
+def _fit_temperature_scaling(
+    model: nn.Module,
+    val_loader: DataLoader,
+    device: torch.device,
+) -> float:
+    """Fit a scalar softmax temperature strictly on validation logits to calibrate confidence."""
+    model.eval()
+    logits_list: List[torch.Tensor] = []
+    targets_list: List[torch.Tensor] = []
+    with torch.inference_mode():
+        for xb, lb, yb in val_loader:
+            xb = xb.to(device)
+            lb = torch.as_tensor(lb, dtype=torch.long, device=device)
+            yb = torch.as_tensor(yb, dtype=torch.long, device=device)
+            logits_list.append(model(xb, lb).float().cpu())
+            targets_list.append(yb.cpu())
+    if not logits_list:
+        return 1.0
+    logits_cat = torch.cat(logits_list, dim=0)
+    targets_cat = torch.cat(targets_list, dim=0)
+    best_t, best_nll = 1.0, float("inf")
+    for t in np.linspace(0.7, 3.5, 57):
+        nll = float(torch.nn.functional.cross_entropy(logits_cat / float(t), targets_cat).item())
+        if nll < best_nll:
+            best_nll = nll
+            best_t = float(t)
+    return round(best_t, 3)
+
+
 def train_and_evaluate(
     dataset_name: str,
     manifest_csv: Path,
@@ -445,12 +483,14 @@ def train_and_evaluate(
     seq_len: int = 24,
     hidden_size: int = 128,
     num_layers: int = 2,
-    dropout: float = 0.3,
+    dropout: float = 0.4,
     bidirectional: bool = True,
     batch_size: int = 16,
     epochs: int = 40,
     lr: float = 1e-3,
-    weight_decay: float = 1e-3,
+    weight_decay: float = 1e-2,
+    label_smoothing: float = 0.08,
+    min_detection_rate: float = 0.0,
     patience: int = 12,
     val_ratio: float = 0.2,
     seed: int = 42,
@@ -458,7 +498,7 @@ def train_and_evaluate(
 ) -> Dict[str, object]:
     """Run one complete, leak-free train/val/test LSTM experiment for `dataset_name`."""
     seed_everything(seed)
-    data = load_manifest_sequences(manifest_csv, target_seq_len=seq_len)
+    data = load_manifest_sequences(manifest_csv, target_seq_len=seq_len, min_detection_rate=min_detection_rate)
     X: np.ndarray = data["X"]  # type: ignore[assignment]
     lengths: np.ndarray = data["lengths"]  # type: ignore[assignment]
     y: np.ndarray = data["y"]  # type: ignore[assignment]
@@ -466,6 +506,7 @@ def train_and_evaluate(
     groups: np.ndarray = data["groups"]  # type: ignore[assignment]
     classes: List[str] = data["classes"]  # type: ignore[assignment]
     feature_names: List[str] = data["feature_names"]  # type: ignore[assignment]
+    preprocess_mode: str = str(data.get("preprocess_mode", "squash"))
 
     raw_train_idx = np.where(splits == "train")[0]
     test_idx = np.where(splits == "test")[0]
@@ -508,6 +549,11 @@ def train_and_evaluate(
     val_loader = DataLoader(SequenceDataset(X_norm[val_idx], lengths[val_idx], y[val_idx], augment=False), batch_size=batch_size, shuffle=False)
     test_loader = DataLoader(SequenceDataset(X_norm[test_idx], lengths[test_idx], y[test_idx], augment=False), batch_size=batch_size, shuffle=False)
 
+    # Balanced inverse-frequency class weights computed ONLY on training split.
+    cls_counts = np.bincount(y[train_idx], minlength=num_classes).astype(np.float32)
+    cls_weights = np.where(cls_counts > 0, cls_counts.sum() / (num_classes * np.maximum(cls_counts, 1.0)), 1.0)
+    weight_tensor = torch.tensor(cls_weights, dtype=torch.float32, device=device)
+
     model = ActionLSTM(
         input_dim=input_dim,
         num_classes=num_classes,
@@ -516,13 +562,13 @@ def train_and_evaluate(
         dropout=dropout,
         bidirectional=bidirectional,
     ).to(device)
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+    criterion = nn.CrossEntropyLoss(weight=weight_tensor, label_smoothing=label_smoothing)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
 
     history: Dict[str, List[float]] = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": []}
-    best_val_score = (-1.0, float("inf"))  # maximize acc, break ties by lower loss
+    best_val_score = (float("-inf"), -1.0)  # minimize val_loss first, break ties with val_acc
     best_epoch = 0
     best_state: Optional[Dict[str, torch.Tensor]] = None
     no_improve = 0
@@ -539,7 +585,7 @@ def train_and_evaluate(
         history["train_acc"].append(tr_acc)
         history["val_acc"].append(va_acc)
 
-        cand = (va_acc, -va_loss)
+        cand = (-va_loss, va_acc)
         if cand > best_val_score:
             best_val_score = cand
             best_epoch = epoch
@@ -561,6 +607,9 @@ def train_and_evaluate(
     if best_state is not None:
         model.load_state_dict(best_state)
 
+    temperature = _fit_temperature_scaling(model, val_loader, device)
+    LOGGER.info("[%s] Fitted validation temperature scaling: T=%.3f | preprocess=%s", dataset_name, temperature, preprocess_mode)
+
     models_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = models_dir / f"action_lstm_{dataset_name}.pt"
     torch.save(
@@ -571,6 +620,8 @@ def train_and_evaluate(
             "feature_names": feature_names,
             "scaler_mean": mean,
             "scaler_std": std,
+            "temperature": temperature,
+            "preprocess_mode": preprocess_mode,
             "hyperparams": {
                 "input_dim": input_dim,
                 "num_classes": num_classes,
@@ -701,9 +752,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--seq-len", type=int, default=24)
     parser.add_argument("--hidden-size", type=int, default=128)
     parser.add_argument("--num-layers", type=int, default=2)
-    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--dropout", type=float, default=0.4)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--label-smoothing", type=float, default=0.08)
+    parser.add_argument("--min-det-rate", type=float, default=0.25)
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--epochs", type=int, default=45)
+    parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--patience", type=int, default=15)
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
@@ -735,6 +789,9 @@ def main() -> int:
             hidden_size=args.hidden_size,
             num_layers=args.num_layers,
             dropout=args.dropout,
+            weight_decay=args.weight_decay,
+            label_smoothing=args.label_smoothing,
+            min_detection_rate=args.min_det_rate,
             batch_size=args.batch_size,
             epochs=args.epochs,
             lr=args.lr,

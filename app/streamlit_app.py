@@ -527,6 +527,18 @@ elif page == "Action Recognition":
         ucf_preds = report["action_results"].get("ucf101", [])
         hmdb_preds = report["action_results"].get("hmdb51", [])
         post = report["posture_summary"]
+        supported = report.get("supported_classes") or {}
+        ucf_classes = supported.get("ucf101") or []
+        hmdb_classes = supported.get("hmdb51") or []
+        det_rate = float(report.get("pose_detection_rate", 0.0))
+        det_frames = int(post.get("detected_frames", round(det_rate * int(report.get("analyzed_frames", 0)))))
+
+        if det_rate < 0.30:
+            st.warning(
+                f"Low pose detection coverage ({det_rate * 100:.1f}%, {det_frames}/{report['analyzed_frames']} frames). "
+                "Action predictions and posture measurements are unreliable on frames without a clearly visible person.",
+                icon=":material/warning:",
+            )
 
         # Hero KPI row
         k1, k2, k3, k4 = st.columns(4)
@@ -549,22 +561,33 @@ elif page == "Action Recognition":
         c_ucf, c_hmdb = st.columns(2)
         with c_ucf:
             with st.container(border=True):
-                T.render_section_heading("UCF101 BiLSTM model", "Grouped video-split action classifier (top 5)")
+                ucf_n = len(ucf_classes) if ucf_classes else "subset"
+                T.render_section_heading("UCF101 BiLSTM model", f"Grouped video-split {ucf_n}-class subset (top 5)")
                 ui_charts.render_action_bar_chart(ucf_preds, "UCF101", "UCF101 top action prediction confidences", "act_ucf_bar", accent=T.ACCENT_PRIMARY)
                 if ucf_preds:
                     st.dataframe(pd.DataFrame(ucf_preds), width="stretch", hide_index=True, alt="UCF101 prediction table")
+                if ucf_classes:
+                    st.caption(f"Supported classes ({len(ucf_classes)} of 101): {', '.join(ucf_classes)}")
         with c_hmdb:
             with st.container(border=True):
-                T.render_section_heading("HMDB51 BiLSTM model", "Official Split 1 social/gesture classifier (top 5)")
+                hmdb_n = len(hmdb_classes) if hmdb_classes else "subset"
+                T.render_section_heading("HMDB51 BiLSTM model", f"Official Split 1 {hmdb_n}-class baseline subset (top 5)")
                 ui_charts.render_action_bar_chart(hmdb_preds, "HMDB51", "HMDB51 top action prediction confidences", "act_hmdb_bar", accent=T.ACCENT_HIGHLIGHT)
                 if hmdb_preds:
                     st.dataframe(pd.DataFrame(hmdb_preds), width="stretch", hide_index=True, alt="HMDB51 prediction table")
+                if hmdb_classes:
+                    st.caption(f"Supported classes ({len(hmdb_classes)} of 51): {', '.join(hmdb_classes)} · Baseline pose-only accuracy is limited (~34%).")
+
+        st.info(
+            "Both classifiers are closed-set subset models — they always score only their supported classes listed above. Videos showing other actions will map to the closest kinematic match.",
+            icon=":material/info:",
+        )
 
         with st.container(border=True):
             T.render_section_heading("Confidence comparison chart", "Separate UCF101 and HMDB51 class confidence scores side by side")
             ui_charts.render_action_comparison_chart(ucf_preds, hmdb_preds)
 
-        T.render_section_heading("Body language & posture indicators", f"Derived from {report['analyzed_frames']} pose-detected frames ({float(report['pose_detection_rate']) * 100:.1f}% coverage)")
+        T.render_section_heading("Body language & posture indicators", f"Derived from {det_frames} / {report['analyzed_frames']} pose-detected frames ({det_rate * 100:.1f}% coverage)")
         b1, b2 = st.columns([1.2, 1.0])
         with b1:
             with st.container(border=True):

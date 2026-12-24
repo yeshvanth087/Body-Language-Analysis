@@ -42,9 +42,14 @@ UCF_GROUP_RE = re.compile(r"^v_(?P<cls>[^_]+)_g(?P<group>\d+)_c(?P<clip>\d+)\.av
 DEFAULT_UCF_CLASSES: Tuple[str, ...] = (
     "BodyWeightSquats",
     "BoxingPunchingBag",
-    "Drumming",
     "Fencing",
     "JumpingJack",
+    "JumpRope",
+    "Lunges",
+    "Punch",
+    "PushUps",
+    "TaiChi",
+    "WalkingWithDog",
 )
 
 DEFAULT_HMDB_CLASSES: Tuple[str, ...] = (
@@ -186,6 +191,7 @@ def extract_video_features_in_memory(
     min_visibility: float = 0.3,
     rolling_window: int = 5,
     low_coverage_threshold: float = 0.25,
+    letterbox: bool = False,
 ) -> Optional[Dict[str, object]]:
     """Sample `target_frames` uniformly across a video, run MediaPipe pose, extract features."""
     cap = cv2.VideoCapture(str(video_path))
@@ -233,7 +239,11 @@ def extract_video_features_in_memory(
 
         frame_results: List[pd_mod.PoseFrameResult] = []
         for idx, frame in enumerate(raw_frames):
-            resized = cv2.resize(frame, resize_wh, interpolation=cv2.INTER_AREA)
+            resized = (
+                pd_mod.letterbox_to_square(frame, resize_wh[0])
+                if letterbox
+                else cv2.resize(frame, resize_wh, interpolation=cv2.INTER_AREA)
+            )
             frame_results.append(
                 detector.detect_image(resized, frame_index=idx, frame_name=f"f{idx:03d}")
             )
@@ -270,6 +280,10 @@ def build_subset_cache(
     project_root: Path,
     target_frames: int = 24,
     seed: int = 42,
+    train_groups_per_class: int = 19,
+    test_groups_per_class: int = 6,
+    clips_per_group: int = 3,
+    letterbox: bool = False,
 ) -> Path:
     """Build and save leak-free subset feature `.npz` files + manifest CSV."""
     ds_cfg = config["datasets"][dataset_name]  # type: ignore[index]
@@ -290,19 +304,26 @@ def build_subset_cache(
         items = select_ucf101_subset(
             videos_dir=project_root / ds_cfg["videos_dir"],
             classes=DEFAULT_UCF_CLASSES,
-            train_groups_per_class=8,
-            test_groups_per_class=3,
-            clips_per_group=3,
+            train_groups_per_class=train_groups_per_class,
+            test_groups_per_class=test_groups_per_class,
+            clips_per_group=clips_per_group,
             seed=seed,
         )
     else:
         raise ValueError(f"Unsupported dataset: {dataset_name}")
 
+    preprocess_mode = "letterbox" if letterbox else "squash"
     out_dir = project_root / "extracted_features" / "lstm_subsets" / dataset_name
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Remove stale .npz files from prior class sets so old classes cannot linger.
+    for old_npz in out_dir.rglob("*.npz"):
+        old_npz.unlink()
     manifest_rows: List[Dict[str, object]] = []
 
-    LOGGER.info("[%s] Extracting pose features for %d videos ...", dataset_name, len(items))
+    LOGGER.info(
+        "[%s] Extracting pose features for %d videos (preprocess=%s) ...",
+        dataset_name, len(items), preprocess_mode,
+    )
     ok_count = 0
     zero_det_count = 0
 
@@ -319,7 +340,7 @@ def build_subset_cache(
             vpath = Path(meta["video_path"])
             cls = meta["class_label"]
             res = extract_video_features_in_memory(
-                vpath, detector=detector, target_frames=target_frames
+                vpath, detector=detector, target_frames=target_frames, letterbox=letterbox
             )
             if res is None:
                 LOGGER.warning("[%s] Unreadable video skipped: %s", dataset_name, vpath.name)
@@ -334,6 +355,7 @@ def build_subset_cache(
                 feature_names=np.array(res["feature_names"]),
                 detected_mask=res["detected_mask"],
                 detection_rate=np.float32(res["detection_rate"]),
+                preprocess_mode=np.array(preprocess_mode),
             )
             ok_count += 1
             if float(res["detection_rate"]) == 0.0:
@@ -347,9 +369,10 @@ def build_subset_cache(
                 "fps": round(float(res["fps"]), 3),
                 "detection_rate": round(float(res["detection_rate"]), 4),
                 "low_coverage": bool(res["low_coverage"]),
+                "preprocess_mode": preprocess_mode,
             })
 
-            if idx % 20 == 0 or idx == len(items):
+            if idx % 50 == 0 or idx == len(items):
                 LOGGER.info(
                     "[%s] Progress: %d/%d processed (ok=%d, zero_det=%d)",
                     dataset_name,
@@ -364,7 +387,7 @@ def build_subset_cache(
     fieldnames = [
         "dataset", "class_label", "video_path", "video_stem", "group_id",
         "split", "split_source", "npz_path", "sampled_frames",
-        "raw_frame_count", "fps", "detection_rate", "low_coverage",
+        "raw_frame_count", "fps", "detection_rate", "low_coverage", "preprocess_mode",
     ]
     with manifest_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
@@ -380,13 +403,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build leak-free pose feature subsets for Phase 6 LSTM.")
     parser.add_argument("--dataset", choices=["ucf101", "hmdb51", "both"], default="both")
     parser.add_argument("--target-frames", type=int, default=24)
+    parser.add_argument("--train-groups", type=int, default=19)
+    parser.add_argument("--test-groups", type=int, default=6)
+    parser.add_argument("--clips-per-group", type=int, default=3)
+    parser.add_argument("--letterbox", action="store_true", help="Preserve aspect ratio by letterboxing to square.")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     cfg = fe.load_config(PROJECT_ROOT / "configs" / "dataset_paths.yaml")
     targets = ["ucf101", "hmdb51"] if args.dataset == "both" else [args.dataset]
     for ds in targets:
-        build_subset_cache(ds, cfg, PROJECT_ROOT, target_frames=args.target_frames, seed=args.seed)
+        build_subset_cache(
+            ds, cfg, PROJECT_ROOT,
+            target_frames=args.target_frames,
+            seed=args.seed,
+            train_groups_per_class=args.train_groups,
+            test_groups_per_class=args.test_groups,
+            clips_per_group=args.clips_per_group,
+            letterbox=args.letterbox,
+        )
     return 0
 
 

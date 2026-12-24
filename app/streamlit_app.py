@@ -323,13 +323,24 @@ elif page == "Video Analysis":
         )
 
     samples = ui_services.list_sample_videos()
-    source_options = ["Upload video", "Workspace sample"] if samples else ["Upload video"]
-    source_mode = st.segmented_control(
-        "Input source",
-        options=source_options,
-        default="Upload video",
-        key="input_source_mode",
-    )
+    if samples:
+        source_options = ["Upload video", "Workspace sample"]
+        if st.session_state.get("input_source_mode") not in source_options:
+            st.session_state["input_source_mode"] = "Upload video"
+        source_mode = st.segmented_control(
+            "Input source",
+            options=source_options,
+            default="Upload video",
+            key="input_source_mode",
+        ) or "Upload video"
+    else:
+        source_mode = "Upload video"
+        st.session_state["input_source_mode"] = "Upload video"
+        st.info(
+            "No bundled sample videos are available in this deployment (datasets are excluded from the repository). Upload your own MP4, AVI, or MOV clip below to analyse it.",
+            title="Upload a video to get started",
+            icon=":material/info:",
+        )
 
     uploaded_file = None
     selected_path: Optional[Path] = None
@@ -343,7 +354,22 @@ elif page == "Video Analysis":
                 "Upload zone" if source_mode == "Upload video" else "Select workspace sample",
                 f"Supported formats: MP4 · AVI · MOV  |  Max size: {ui_services.MAX_UPLOAD_MB} MB  |  Inference-only",
             )
-            if source_mode == "Upload video":
+            if source_mode == "Workspace sample" and samples:
+                labels = [s["label"] for s in samples]
+                chosen = st.selectbox("Choose a real dataset sample clip", labels, key="sample_picker")
+                match = next((s for s in samples if s["label"] == chosen), None)
+                if match is None:
+                    st.warning("The selected sample video is no longer available. Please choose another clip or upload your own video.")
+                else:
+                    candidate_path = Path(match["path"])
+                    if candidate_path.is_file():
+                        selected_path = candidate_path
+                        display_name = selected_path.name
+                        size_mb = selected_path.stat().st_size / (1024 ** 2)
+                        st.caption(f"Source path: `{selected_path.name}` · `{size_mb:.2f} MB`")
+                    else:
+                        st.warning(f"Sample file `{candidate_path.name}` could not be found on disk. Please upload a video instead.")
+            else:
                 uploaded_file = st.file_uploader(
                     "Drag and drop a video file here, or click Browse",
                     type=None,
@@ -360,14 +386,6 @@ elif page == "Video Analysis":
                         st.error(validation_error, title="Unsupported or invalid file", icon=":material/error:")
                     else:
                         st.progress(100, text=f"Ready to analyse · {display_name} ({size_mb:.2f} MB)")
-            else:
-                labels = [s["label"] for s in samples]
-                chosen = st.selectbox("Choose a real dataset sample clip", labels, key="sample_picker")
-                match = next(s for s in samples if s["label"] == chosen)
-                selected_path = Path(match["path"])
-                display_name = selected_path.name
-                size_mb = selected_path.stat().st_size / (1024 ** 2)
-                st.caption(f"Source path: `{selected_path.name}` · `{size_mb:.2f} MB`")
 
             st.space("small")
             can_run = (
@@ -634,12 +652,15 @@ elif page == "Skeleton Analysis":
     )
 
     default_skel_mode = "NTU RGB+D 3D Skeleton Lab" if status["ntu_ready"] else "Uploaded Video Pose Skeleton"
+    skel_options = ["NTU RGB+D 3D Skeleton Lab", "Uploaded Video Pose Skeleton"]
+    if st.session_state.get("skel_mode") not in skel_options:
+        st.session_state["skel_mode"] = default_skel_mode
     mode = st.segmented_control(
         "Skeleton view",
-        options=["NTU RGB+D 3D Skeleton Lab", "Uploaded Video Pose Skeleton"],
+        options=skel_options,
         default=default_skel_mode,
         key="skel_mode",
-    )
+    ) or default_skel_mode
 
     if mode == "NTU RGB+D 3D Skeleton Lab":
         ntu_ok, ntu_items = ui_services.load_ntu_cache_metadata()
@@ -661,6 +682,8 @@ elif page == "Skeleton Analysis":
                     T.render_kpi_card("Peak VRAM", f"{ntu_m['peak_torch_allocated_mb']} MB", "10 body-language classes", T.COLOR_WARNING)
 
             st.space("small")
+            chosen_item = None
+            run_ntu = False
             with st.container(border=True):
                 c_sel, c_btn = st.columns([2.6, 1.0], vertical_alignment="bottom")
                 with c_sel:
@@ -669,15 +692,20 @@ elif page == "Skeleton Analysis":
                         options=[it["label"] for it in ntu_items],
                         key="ntu_seq_select",
                     )
-                chosen_item = next(it for it in ntu_items if it["label"] == sel_label)
+                chosen_item = next((it for it in ntu_items if it["label"] == sel_label), None)
                 with c_btn:
                     run_ntu = st.button(
                         "Run Skeleton Inference",
                         type="primary",
                         icon=":material/play_arrow:",
+                        disabled=chosen_item is None,
                         width="stretch",
                         key="ntu_run_btn",
                     )
+
+            if chosen_item is None:
+                st.warning("Selected NTU skeleton sequence is unavailable. Choose another sequence from the list.")
+                st.stop()
 
             # Run automatically if selection changed or user clicked Run.
             cached_ntu = st.session_state.get("ntu_last_result")

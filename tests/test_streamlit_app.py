@@ -157,3 +157,70 @@ def test_upload_and_analyze_triggers_pipeline(tmp_path: Path) -> None:
     assert not at.exception
     assert mock_run.called
     assert len(at.success) >= 1
+
+
+def test_cloud_startup_without_datasets_or_samples(tmp_path: Path) -> None:
+    """Simulate Streamlit Community Cloud where datasets/, extracted_features/, and results/ are absent."""
+    fake_report = _build_mock_report(tmp_path)
+    with (
+        patch("app.ui_services.list_sample_videos", return_value=[]),
+        patch("app.ui_services.scan_analysis_history", return_value=[]),
+        patch("app.ui_services.load_model_benchmarks", return_value={}),
+        patch("app.ui_services.load_ntu_cache_metadata", return_value=(False, [])),
+        patch("app.ui_services.run_video_analysis", return_value=fake_report) as mock_run,
+    ):
+        at = AppTest.from_file(APP_FILE, default_timeout=25).run()
+        assert not at.exception
+
+        # Stale/None source mode must never trigger StopIteration on Video Analysis.
+        at.session_state["input_source_mode"] = "Workspace sample"
+        at.radio(key="nav_page").set_value(NAV_ITEMS[1]).run()
+        assert not at.exception
+        assert len(at.selectbox) == 0
+        assert any("no bundled sample videos" in i.value.lower() for i in at.info)
+
+        # Uploaded-video workflow still works end-to-end without bundled samples.
+        at.file_uploader(key="video_uploader").upload("cloud_clip.mp4", b"fake-bytes").run()
+        at.button(key="analyze_btn").click().run()
+        assert not at.exception
+        assert mock_run.called
+        assert len(at.success) >= 1
+
+        # All remaining pages start cleanly with empty cloud data.
+        for item in NAV_ITEMS:
+            at.radio(key="nav_page").set_value(item).run()
+            assert not at.exception, f"Cloud startup exception on '{item}': {at.exception}"
+
+        # Specifically test NTU lab warning branch when cache is absent.
+        at.radio(key="nav_page").set_value(NAV_ITEMS[4]).run()
+        at.segmented_control(key="skel_mode").set_value("NTU RGB+D 3D Skeleton Lab").run()
+        assert not at.exception
+        assert len(at.warning) >= 1
+
+
+def test_sample_videos_available_and_missing_file_safe(tmp_path: Path) -> None:
+    """When sample videos exist, selector works normally and handles stale/missing files safely."""
+    good_vid = tmp_path / "real_sample.avi"
+    good_vid.write_bytes(b"video-bytes")
+    fake_samples = [
+        {"label": "Sample — missing", "path": str(tmp_path / "deleted.avi")},
+        {"label": "Sample — present", "path": str(good_vid)},
+    ]
+    with patch("app.ui_services.list_sample_videos", return_value=fake_samples):
+        at = AppTest.from_file(APP_FILE, default_timeout=25).run()
+        at.radio(key="nav_page").set_value(NAV_ITEMS[1]).run()
+        at.segmented_control(key="input_source_mode").set_value("Workspace sample").run()
+        assert not at.exception
+        assert len(at.selectbox) == 1
+        # Missing file shows warning and keeps Analyze disabled safely.
+        assert any("could not be found" in w.value.lower() for w in at.warning)
+        assert at.button(key="analyze_btn").disabled is True
+
+        # Selecting valid sample enables Analyze without errors.
+        at.selectbox(key="sample_picker").set_value("Sample — present").run()
+        assert not at.exception
+        assert at.button(key="analyze_btn").disabled is False
+
+        # Deselecting segmented_control (returns None) must never raise StopIteration.
+        at.segmented_control(key="input_source_mode").set_value(None).run()
+        assert not at.exception

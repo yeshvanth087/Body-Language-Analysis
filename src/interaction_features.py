@@ -18,7 +18,7 @@ two people are detected or key landmarks have low visibility.
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -32,6 +32,8 @@ RIGHT_HIP = 24
 
 EPS = 1e-6
 CLOSE_CONTACT_TORSO_DIST_THRESH = 1.35
+DEFAULT_INTERACTION_MIN_VIS = 0.25
+DEFAULT_ROLLING_WINDOW = 5
 
 INTERACTION_FEATURE_COLUMNS: Tuple[str, ...] = (
     "two_person_detected",
@@ -141,18 +143,85 @@ def _arm_reach_and_wrap(
     return float(np.mean(torso_dists)), float(min_sh), float(np.clip(wrap_score, 0.0, 1.0))
 
 
+def schema_requires_interactions(feature_names: Sequence[str]) -> bool:
+    """Return True if any authoritative interaction column is present in `feature_names`."""
+    inter_set = set(INTERACTION_FEATURE_COLUMNS)
+    return any(col in inter_set for col in feature_names)
+
+
+def merge_pose_and_interaction_features(
+    pose_df: pd.DataFrame,
+    inter_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Validate and merge pose features with the authoritative interaction feature schema."""
+    missing = [c for c in INTERACTION_FEATURE_COLUMNS if c not in inter_df.columns]
+    if missing:
+        raise ValueError(
+            f"Interaction DataFrame missing required columns ({len(missing)}): {missing}"
+        )
+    if len(pose_df) != len(inter_df):
+        raise ValueError(
+            f"Frame count mismatch when merging pose ({len(pose_df)}) and interaction ({len(inter_df)}) features."
+        )
+    ordered_inter = (
+        inter_df.loc[:, list(INTERACTION_FEATURE_COLUMNS)]
+        .reset_index(drop=True)
+        .astype(np.float32)
+        .replace([np.inf, -np.inf], 0.0)
+        .fillna(0.0)
+    )
+    ordered_pose = (
+        pose_df.reset_index(drop=True)
+        .astype(np.float32)
+        .replace([np.inf, -np.inf], 0.0)
+        .fillna(0.0)
+    )
+    dup = set(ordered_pose.columns) & set(ordered_inter.columns)
+    if dup:
+        raise ValueError(f"Duplicate feature columns across pose and interaction schemas: {sorted(dup)}")
+    return pd.concat([ordered_pose, ordered_inter], axis=1)
+
+
+def validate_feature_dataframe(
+    frame_df: pd.DataFrame,
+    expected_columns: Sequence[str],
+) -> np.ndarray:
+    """Validate exact column presence/order and return finite `(T, F)` float32 matrix."""
+    expected = list(expected_columns)
+    missing = [c for c in expected if c not in frame_df.columns]
+    if missing:
+        raise ValueError(
+            f"Feature schema mismatch: missing {len(missing)} required column(s) {missing}. "
+            f"Expected {len(expected)} columns, got {len(frame_df.columns)}."
+        )
+    if frame_df.empty:
+        return np.zeros((0, len(expected)), dtype=np.float32)
+    mat = frame_df.loc[:, expected].to_numpy(dtype=np.float32, copy=True)
+    return np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
+
+
 def extract_interaction_features(
     lms_a: np.ndarray,
     mask_a: np.ndarray,
     lms_b: np.ndarray,
     mask_b: np.ndarray,
     dt_sec: float = 0.2,
-    min_visibility: float = 0.25,
+    min_visibility: float = DEFAULT_INTERACTION_MIN_VIS,
     close_dist_thresh: float = CLOSE_CONTACT_TORSO_DIST_THRESH,
-    rolling_window: int = 5,
+    rolling_window: int = DEFAULT_ROLLING_WINDOW,
 ) -> pd.DataFrame:
-    """Compute `(T, 14)` DataFrame of normalized two-person interaction features."""
-    t_len = lms_a.shape[0]
+    """Compute `(T, 14)` float32 DataFrame of normalized two-person interaction features."""
+    t_len = int(lms_a.shape[0])
+    if not (len(mask_a) == t_len and lms_b.shape[0] == t_len and len(mask_b) == t_len):
+        raise ValueError(
+            f"Mismatched sequence lengths: lms_a={t_len}, mask_a={len(mask_a)}, "
+            f"lms_b={lms_b.shape[0]}, mask_b={len(mask_b)}"
+        )
+    if t_len == 0:
+        return pd.DataFrame(
+            {c: np.zeros(0, dtype=np.float32) for c in INTERACTION_FEATURE_COLUMNS},
+            columns=list(INTERACTION_FEATURE_COLUMNS),
+        )
     safe_dt = max(float(dt_sec), EPS)
     cols: Dict[str, np.ndarray] = {c: np.zeros(t_len, dtype=np.float32) for c in INTERACTION_FEATURE_COLUMNS}
     prev_rel_vec: np.ndarray | None = None
@@ -239,7 +308,12 @@ def extract_interaction_features(
         .mean()
         .to_numpy(dtype=np.float32)
     )
-    return pd.DataFrame(cols).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    return (
+        pd.DataFrame(cols, columns=list(INTERACTION_FEATURE_COLUMNS))
+        .astype(np.float32)
+        .replace([np.inf, -np.inf], 0.0)
+        .fillna(0.0)
+    )
 
 
 def summarize_interaction_features(

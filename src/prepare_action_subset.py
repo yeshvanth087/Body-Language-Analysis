@@ -274,12 +274,17 @@ def extract_video_features_in_memory(
                 low_coverage_threshold=low_coverage_threshold,
             )
             inter_df = ife.extract_interaction_features(
-                lms_a, mask_a, lms_b, mask_b, dt_sec=dt_sec, min_visibility=0.25, rolling_window=rolling_window
+                lms_a,
+                mask_a,
+                lms_b,
+                mask_b,
+                dt_sec=dt_sec,
+                min_visibility=ife.DEFAULT_INTERACTION_MIN_VIS,
+                rolling_window=rolling_window,
             )
             two_person_ratio = float(inter_df["two_person_detected"].mean()) if len(inter_df) else 0.0
-            merged_df = pd.concat(
-                [feat_res["frame_df"].reset_index(drop=True), inter_df.reset_index(drop=True)],  # type: ignore[union-attr]
-                axis=1,
+            merged_df = ife.merge_pose_and_interaction_features(
+                feat_res["frame_df"], inter_df  # type: ignore[arg-type]
             )
             seq_features = merged_df.to_numpy(dtype=np.float32)
             feat_names = list(merged_df.columns)

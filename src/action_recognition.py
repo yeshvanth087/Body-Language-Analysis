@@ -41,6 +41,8 @@ from torch.utils.data import DataLoader, Dataset
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+from src import interaction_features as ife  # noqa: E402
+
 LOGGER = logging.getLogger("action_recognition")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -199,6 +201,8 @@ def load_manifest_sequences(
     with_interactions = False
     if "with_interactions" in df.columns and not df["with_interactions"].dropna().empty:
         with_interactions = bool(df["with_interactions"].dropna().iloc[0])
+    if kept_feature_names and ife.schema_requires_interactions(kept_feature_names):
+        with_interactions = True
 
     return {
         "X": np.stack(sequences, axis=0),

@@ -78,8 +78,20 @@ def _load_lstm_checkpoint(ckpt_path: Path, device: torch.device) -> Optional[Dic
         return None
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     hp = ckpt["hyperparams"]
+    feat_names = list(ckpt["feature_names"])
+    scaler_mean = np.asarray(ckpt["scaler_mean"], dtype=np.float32)
+    scaler_std = np.asarray(ckpt["scaler_std"], dtype=np.float32)
+    input_dim = int(hp["input_dim"])
+    if not (len(feat_names) == input_dim == len(scaler_mean) == len(scaler_std)):
+        raise ValueError(
+            f"Checkpoint schema mismatch in {ckpt_path.name}: input_dim={input_dim}, "
+            f"feature_names={len(feat_names)}, scaler_mean={len(scaler_mean)}, scaler_std={len(scaler_std)}"
+        )
+    # Derive interaction requirement directly from the authoritative feature_names schema
+    # (never rely solely on an optional metadata boolean).
+    requires_interactions = bool(ckpt.get("with_interactions", False)) or ife.schema_requires_interactions(feat_names)
     model = ar.ActionLSTM(
-        input_dim=int(hp["input_dim"]),
+        input_dim=input_dim,
         num_classes=int(hp["num_classes"]),
         hidden_size=int(hp["hidden_size"]),
         num_layers=int(hp["num_layers"]),
@@ -91,13 +103,13 @@ def _load_lstm_checkpoint(ckpt_path: Path, device: torch.device) -> Optional[Dic
     return {
         "model": model,
         "classes": list(ckpt["classes"]),
-        "feature_names": list(ckpt["feature_names"]),
-        "scaler_mean": np.asarray(ckpt["scaler_mean"], dtype=np.float32),
-        "scaler_std": np.asarray(ckpt["scaler_std"], dtype=np.float32),
+        "feature_names": feat_names,
+        "scaler_mean": scaler_mean,
+        "scaler_std": scaler_std,
         "seq_len": int(hp["seq_len"]),
         "temperature": float(ckpt.get("temperature", 1.0)),
         "preprocess_mode": str(ckpt.get("preprocess_mode", "squash")),
-        "with_interactions": bool(ckpt.get("with_interactions", False)),
+        "with_interactions": requires_interactions,
     }
 
 
@@ -164,8 +176,7 @@ def _predict_lstm_action_with_diagnostics(
     model: torch.nn.Module = bundle["model"]  # type: ignore[assignment]
     temperature: float = max(0.1, float(bundle.get("temperature", 1.0)))  # type: ignore[arg-type]
 
-    mat = frame_df[feat_names].to_numpy(dtype=np.float32)
-    mat = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
+    mat = ife.validate_feature_dataframe(frame_df, feat_names)
     fixed, valid_len = ar.pad_or_resample_sequence(mat, seq_len)
     if valid_len > 0:
         fixed[:valid_len] = np.clip((fixed[:valid_len] - mean) / std, -8.0, 8.0)
@@ -665,11 +676,24 @@ def analyze_video(
                     prim_l, prim_m = lb, mb
                 else:
                     prim_l, prim_m = la, ma
-                m_feat = fe.extract_features_from_sequence(prim_l, prim_m, dt_sec=lstm_dt, min_visibility=0.3)
-                m_inter = ife.extract_interaction_features(la, ma, lb, mb, dt_sec=lstm_dt, min_visibility=0.25)
-                lstm_df_by_key[(mode, True)] = pd.concat(
-                    [m_feat["frame_df"].reset_index(drop=True), m_inter.reset_index(drop=True)],  # type: ignore[union-attr]
-                    axis=1,
+                m_feat = fe.extract_features_from_sequence(
+                    prim_l,
+                    prim_m,
+                    dt_sec=lstm_dt,
+                    min_visibility=0.3,
+                    rolling_window=ife.DEFAULT_ROLLING_WINDOW,
+                )
+                m_inter = ife.extract_interaction_features(
+                    la,
+                    ma,
+                    lb,
+                    mb,
+                    dt_sec=lstm_dt,
+                    min_visibility=ife.DEFAULT_INTERACTION_MIN_VIS,
+                    rolling_window=ife.DEFAULT_ROLLING_WINDOW,
+                )
+                lstm_df_by_key[(mode, True)] = ife.merge_pose_and_interaction_features(
+                    m_feat["frame_df"], m_inter  # type: ignore[arg-type]
                 )
             else:
                 m_poses: List[pd_mod.PoseFrameResult] = []
@@ -696,7 +720,15 @@ def analyze_video(
     det_rate = float(disp_feat["detection_rate"])
     posture_summary = _summarize_posture_cues(timeline_df_full, det_rate)
 
-    inter_df = ife.extract_interaction_features(d_lms_a, d_mask_a, d_lms_b, d_mask_b, dt_sec=disp_dt, min_visibility=0.25)
+    inter_df = ife.extract_interaction_features(
+        d_lms_a,
+        d_mask_a,
+        d_lms_b,
+        d_mask_b,
+        dt_sec=disp_dt,
+        min_visibility=ife.DEFAULT_INTERACTION_MIN_VIS,
+        rolling_window=ife.DEFAULT_ROLLING_WINDOW,
+    )
     interaction_summary = ife.summarize_interaction_features(inter_df, dt_sec=disp_dt, max_persons_detected=max_persons_det)
     two_person_ratio = float(interaction_summary["two_person_ratio"])
     close_contact_ratio = float(interaction_summary["close_contact_ratio"])
